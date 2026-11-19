@@ -1,0 +1,138 @@
+#!/usr/bin/python3
+"""tvbox-bigfiles: which big files this box has opted to sync.
+
+The shared folder's bigfiles/ directory is ignored by default. This box
+lists what it wants in .stignore-bigfiles, one line per path, each
+`!/bigfiles/PATH`. That file is the only record; nothing else is kept.
+
+Every read-modify-write of it holds a flock on $TVBOX_STATE/bigfiles.lock.
+
+    tvbox-bigfiles tidy     rewrite the file keeping only valid lines
+"""
+import fcntl
+import os
+import sys
+
+FILE = ".stignore-bigfiles"
+SPECIAL = "\\*?[]{}"
+
+
+def escape(rel):
+    return "".join("\\" + c if c in SPECIAL else c for c in rel)
+
+
+def _valid(rel):
+    parts = rel.split("/")
+    return (parts[0] == "bigfiles" and len(parts) > 1 and "\n" not in rel
+            and all(p not in ("", ".", "..") for p in parts))
+
+
+def to_line(rel):
+    if not _valid(rel):
+        raise ValueError("not a path under bigfiles/: %r" % rel)
+    return "!/" + escape(rel)
+
+
+def from_line(line):
+    if not line.startswith("!/"):
+        return None
+    out, chars = [], iter(line[2:])
+    for c in chars:
+        if c == "\\":
+            c = next(chars, "")
+            if c not in SPECIAL or c == "":
+                return None
+        elif c in SPECIAL:
+            return None
+        out.append(c)
+    rel = "".join(out)
+    return rel if _valid(rel) else None
+
+
+class Rules:
+    """The rules file, read and written while holding the lock."""
+
+    def __init__(self, folder, state):
+        self.path = os.path.join(os.fspath(folder), FILE)
+        self.lock = os.path.join(os.fspath(state), "bigfiles.lock")
+        self.paths, self.dropped = [], []
+        self._saved = None
+        self._fd = None
+
+    def __enter__(self):
+        self._fd = os.open(self.lock, os.O_RDWR | os.O_CREAT, 0o644)
+        fcntl.flock(self._fd, fcntl.LOCK_EX)
+        try:
+            self._load()
+        except BaseException:
+            self.__exit__()
+            raise
+        return self
+
+    def __exit__(self, *exc):
+        if self._fd is not None:
+            os.close(self._fd)  # closing releases the flock
+            self._fd = None
+        return False
+
+    def _load(self):
+        try:
+            with open(self.path, encoding="utf-8") as f:
+                text = f.read()
+        except FileNotFoundError:
+            return
+        self._saved = text
+        for line in text.splitlines():
+            rel = from_line(line)
+            if rel is None:
+                self.dropped.append(line)
+            elif rel not in self.paths:
+                self.paths.append(rel)
+
+    def covers(self, rel):
+        return any(rel == p or rel.startswith(p + "/") for p in self.paths)
+
+    def add(self, rel):
+        to_line(rel)  # refuses what can't be written
+        if self.covers(rel):
+            return False
+        self.paths.append(rel)
+        return True
+
+    def remove(self, rel):
+        if rel in self.paths:
+            self.paths.remove(rel)
+
+    def save(self):
+        text = "".join(to_line(p) + "\n" for p in self.paths)
+        if text == self._saved:
+            return False
+        tmp = self.path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(text)
+        os.replace(tmp, self.path)
+        self._saved = text
+        return True
+
+
+def _where():
+    inside = os.environ.get("TVBOX_INSIDE", "/home/tv/terminalvalues")
+    state = os.environ.get("TVBOX_STATE", "/state")
+    return inside, state
+
+
+def tidy():
+    with Rules(*_where()) as rules:
+        rules.save()
+    return 0
+
+
+def main(argv):
+    if argv and argv[0] == "tidy" and len(argv) == 1:
+        return tidy()
+    print("usage: tvbox-bigfiles tidy", file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
