@@ -51,6 +51,35 @@ def test_line_round_trips_pattern_characters():
     assert bf.from_line(bf.to_line(ODD)) == ODD
 
 
+def test_pattern_characters_round_trip_one_by_one():
+    for c in "\\*?[]{}":
+        rel = "bigfiles/x%sy" % c
+        assert bf.to_line(rel) == "!/bigfiles/x\\%sy" % c
+        assert bf.from_line(bf.to_line(rel)) == rel
+
+
+def test_inner_spaces_stay_allowed():
+    rel = "bigfiles/b roll/ take 2.mov"
+    assert bf.from_line(bf.to_line(rel)) == rel
+
+
+UNREADABLE = ["bigfiles/a\rb.mov", "bigfiles/a\u2028b", "bigfiles/a\u2029b", "bigfiles/a\x0cb",
+              "bigfiles/\x85x", "bigfiles/a\x7fb", "bigfiles/a\tb", "bigfiles/a ", "bigfiles/a/b "]
+
+
+@pytest.mark.parametrize("bad", UNREADABLE)
+def test_names_syncthing_would_misread_are_refused(bad):
+    with pytest.raises(ValueError):
+        bf.to_line(bad)
+    assert bf.from_line("!/" + bad) is None
+
+
+def test_rules_split_only_on_newline(folder, state):
+    (folder / ".stignore-bigfiles").write_text("!/bigfiles/a\rb.mov\n", newline="")
+    with bf.Rules(folder, state) as r:
+        assert r.paths == [] and r.dropped == ["!/bigfiles/a\rb.mov"]
+
+
 @pytest.mark.parametrize("bad", ["doc/x.md", "bigfiles", "bigfiles/", "bigfiles/../doc/x",
                                  "bigfiles/a//b", "bigfiles/a\nb", "/bigfiles/a"])
 def test_to_line_refuses(bad):

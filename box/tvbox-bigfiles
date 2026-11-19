@@ -23,8 +23,12 @@ def escape(rel):
 
 def _valid(rel):
     parts = rel.split("/")
-    return (parts[0] == "bigfiles" and len(parts) > 1 and "\n" not in rel
-            and all(p not in ("", ".", "..") for p in parts))
+    # Syncthing reads the file by lines and trims each one, so a path with a
+    # control character, or trailing whitespace, would not come back unchanged.
+    return (parts[0] == "bigfiles" and len(parts) > 1
+            and all(p not in ("", ".", "..") for p in parts)
+            and not any(c < " " or c in "\x7f\x85\u2028\u2029" for c in rel)
+            and rel == rel.rstrip())
 
 
 def to_line(rel):
@@ -77,12 +81,15 @@ class Rules:
 
     def _load(self):
         try:
-            with open(self.path, encoding="utf-8") as f:
+            with open(self.path, encoding="utf-8", newline="") as f:
                 text = f.read()
         except FileNotFoundError:
             return
         self._saved = text
-        for line in text.splitlines():
+        lines = text.split("\n")
+        if lines[-1] == "":
+            lines.pop()
+        for line in lines:
             rel = from_line(line)
             if rel is None:
                 self.dropped.append(line)
@@ -108,7 +115,7 @@ class Rules:
         if text == self._saved:
             return False
         tmp = self.path + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
+        with open(tmp, "w", encoding="utf-8", newline="") as f:
             f.write(text)
         os.replace(tmp, self.path)
         self._saved = text
