@@ -833,3 +833,44 @@ def test_a_pass_cannot_run_during_an_unsync(folder, state, st, run, monkeypatch)
     unsync.join(10)
     assert entered.wait(10)
     assert got == {"exit": 0, "file then": False}
+
+
+@pytest.fixture(autouse=True)
+def real_rules(monkeypatch):
+    """The box's own sync rules, so what never syncs here is what never syncs in the box."""
+    monkeypatch.setenv("TVBOX_STIGNORE", str(ROOT / "box" / "stignore"))
+
+
+@pytest.mark.parametrize("rel", [".DS_Store", "bigfiles/a/.DS_Store", "bigfiles/x/claude.md",
+                                 "bigfiles/secrets/key.mov", "bigfiles/.venv/x"])
+def test_never_syncs(rel):
+    assert bf.never_syncs(rel)
+
+
+@pytest.mark.parametrize("rel", ["bigfiles/broll/a.mov", "bigfiles/doc/x.mp4", "bigfiles/mysecrets/a.mov"])
+def test_syncs(rel):
+    assert not bf.never_syncs(rel)
+
+
+def test_never_syncs_nothing_without_the_rules(tmp_path, monkeypatch):
+    for path in (tmp_path / "missing", tmp_path):
+        monkeypatch.setenv("TVBOX_STIGNORE", str(path))
+        assert not bf.never_syncs("bigfiles/a/.DS_Store")
+
+
+def test_unsync_removes_a_ds_store_with_the_directory(folder, st, run):
+    put(folder, "bigfiles/broll/a.mov"); put(folder, "bigfiles/broll/.DS_Store")
+    rules(folder, "!/bigfiles/broll\n"); st.held("bigfiles/broll/a.mov")
+    assert run("unsync", "bigfiles/broll") == 0
+    assert not (folder / "bigfiles/broll").exists()
+    assert (folder / ".stignore-bigfiles").read_text() == ""
+
+
+def test_unsync_leaves_other_files_that_never_sync(folder, st, run, capsys):
+    put(folder, "bigfiles/review/cut.mp4"); put(folder, "bigfiles/review/CLAUDE.md")
+    rules(folder, "!/bigfiles/review\n"); st.held("bigfiles/review/cut.mp4")
+    assert run("unsync", "bigfiles/review") == 0
+    assert not (folder / "bigfiles/review/cut.mp4").exists()
+    assert (folder / "bigfiles/review/CLAUDE.md").exists()
+    assert ("bigfiles/review still holds files TV never syncs (CLAUDE.md); they were left.\n"
+            in capsys.readouterr().out)

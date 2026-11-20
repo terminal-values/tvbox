@@ -16,6 +16,7 @@ Every read-modify-write of it holds a flock on $TVBOX_STATE/bigfiles.lock.
                             remove this computer's copy, once TVhome has it
 """
 import fcntl
+import functools
 import http.client
 import json
 import os
@@ -375,16 +376,48 @@ def _regular(path):
         return False
 
 
+@functools.lru_cache(maxsize=None)
+def _never_names(path):
+    """The names the box's rules ignore in every directory: (name, ignoring case)."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            lines = f.read().splitlines()
+    except (OSError, UnicodeError):
+        return ()
+    out = []
+    for line in lines:
+        line = line.strip()
+        icase = line.startswith("(?i)")
+        if icase:
+            line = line[len("(?i)"):]
+        if (not line or line.startswith(("//", "!", "/", "#")) or line == "*"
+                or any(c in line for c in "*?[]{}")):
+            continue
+        out.append((line.lower() if icase else line, icase))
+    return tuple(out)
+
+
+def never_syncs(rel):
+    """Whether some part of rel is a name the box's rules ignore everywhere, such
+    as .DS_Store: Syncthing never carries it, whatever the lines say."""
+    names = _never_names(os.environ.get("TVBOX_STIGNORE", "/etc/tvbox/stignore"))
+    return any((part.lower() if icase else part) == name
+               for part in rel.split("/") for name, icase in names)
+
+
 def files_on_disk(folder, rel):
-    """The members' files at or under rel: regular files, never through a symlink."""
+    """The members' files at or under rel: regular files, never through a symlink,
+    and none that never sync."""
     full = os.path.join(os.fspath(folder), rel)
     if os.path.islink(full) or not os.path.isdir(full):
-        return [rel] if _regular(full) and not TEMP.match(os.path.basename(rel)) else []
+        return [rel] if (_regular(full) and not TEMP.match(os.path.basename(rel))
+                         and not never_syncs(rel)) else []
     out = []
     for root, _, names in os.walk(full):  # doesn't descend into symlinked directories
         for name in names:
-            if not TEMP.match(name) and _regular(os.path.join(root, name)):
-                out.append(os.path.relpath(os.path.join(root, name), os.fspath(folder)))
+            path = os.path.relpath(os.path.join(root, name), os.fspath(folder))
+            if not TEMP.match(name) and _regular(os.path.join(root, name)) and not never_syncs(path):
+                out.append(path)
     return sorted(out)
 
 
@@ -408,9 +441,10 @@ def _below(rel, top):
     return rel == top or rel.startswith(top + "/")
 
 
-def _prune(folder, rules, rel):
+def _prune(folder, rules, rel, left=None):
     """Remove the directory rel if nothing is left in it but Syncthing's temporary
-    files for files no line asks for. Whether it was removed."""
+    files for files no line asks for, and a .DS_Store. Whether it was removed.
+    If all that keeps it is files that never sync, their names go in left[rel]."""
     full = os.path.join(os.fspath(folder), rel)
     if os.path.islink(full):
         return False
@@ -418,10 +452,20 @@ def _prune(folder, rules, rel):
         names = os.listdir(full)
     except OSError:
         return False
+    never = []
     for name in names:
         m = TEMP.match(name)
-        if not m or rules.covers(rel + "/" + m.group(1)) or not _regular(os.path.join(full, name)):
+        regular = _regular(os.path.join(full, name))
+        if m and regular and not rules.covers(rel + "/" + m.group(1)):
+            continue
+        if not never_syncs(rel + "/" + name):
             return False
+        if not (regular and name.lower() == ".ds_store"):
+            never.append(name)
+    if never:
+        if left is not None:
+            left[rel] = sorted(never)
+        return False
     try:
         for name in names:
             os.remove(os.path.join(full, name))
@@ -587,8 +631,11 @@ def _unsync(folder, rules, api, args, targets):
         if os.path.isdir(full) and not os.path.islink(full):
             for root, _, _ in os.walk(full):
                 dirs.add(os.path.relpath(root, folder))
+    left = {}  # directories kept only by files that never sync: their names
     for d in sorted(dirs, key=lambda d: d.count("/"), reverse=True):
-        while d.startswith("bigfiles/") and _prune(folder, rules, d):
+        if never_syncs(d):
+            continue  # the directory above names it
+        while d.startswith("bigfiles/") and _prune(folder, rules, d, left):
             d = os.path.dirname(d)
 
     # A file kept goes on syncing, so the next try starts from a true record.
@@ -601,6 +648,8 @@ def _unsync(folder, rules, api, args, targets):
 
     if removed:
         print("Removed your copy. TVhome still has it.")
+    for d in sorted(left):
+        print("%s still holds files TV never syncs (%s); they were left." % (d, ", ".join(left[d])))
     for f in changed:
         print("%s changed while it was being removed, so it was kept." % f, file=sys.stderr)
     stuck = [arg for arg, t in here if any(f not in ignored for f in files[t])]
