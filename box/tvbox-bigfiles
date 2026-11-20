@@ -480,15 +480,18 @@ def _unsync(folder, rules, api, args, targets):
     gone = [t for _, t in here]
 
     # 2. Remove the lines: each path's own, those below it, and any directory above
-    # it, which gives way to a line for each other file on disk under it.
+    # it, which gives way to a line for each other file under it, on disk or on
+    # TVhome, so that a fetch already under way keeps coming.
     for p in list(rules.paths):
         if any(_below(p, t) for t in gone):
             rules.remove(p)
     unfollowed = [p for p in rules.paths if any(_below(t, p) for t in gone)]
     for p in unfollowed:
         rules.remove(p)
+    tree = api.browse() if unfollowed else {}
     for p in unfollowed:
-        for f in files_on_disk(folder, p):
+        others = set(files_on_disk(folder, p)) | {f for f in tree if f.startswith(p + "/")}
+        for f in sorted(others):
             if not any(_below(f, t) for t in gone):
                 try:
                     rules.add(f)

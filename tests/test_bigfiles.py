@@ -607,6 +607,27 @@ def test_unsync_refuses_to_unfollow_a_directory_holding_a_name_it_cant_list(fold
     assert (folder / ".stignore-bigfiles").read_text() == "!/bigfiles/review\n"
 
 
+def test_unsync_keeps_fetching_what_a_directory_it_stops_following_has_on_tvhome(folder, st, run, capsys):
+    put(folder, "bigfiles/review/b.mp4"); put(folder, "bigfiles/review/c.mp4")
+    st.tree = {"bigfiles/review/b.mp4": 5, "bigfiles/review/c.mp4": 5, "bigfiles/review/d.mp4": 5,
+               "bigfiles/other/e.mov": 5}
+    rules(folder, "!/bigfiles/review\n"); st.held("bigfiles/review/b.mp4")
+    assert run("unsync", "bigfiles/review/b.mp4") == 0
+    assert (folder / ".stignore-bigfiles").read_text() == "!/bigfiles/review/c.mp4\n!/bigfiles/review/d.mp4\n"
+    assert not (folder / "bigfiles/review/b.mp4").exists()
+    assert "bigfiles/review is no longer followed" in capsys.readouterr().out
+
+
+def test_unsync_refuses_to_unfollow_a_directory_whose_tvhome_names_it_cant_list(folder, st, run, capsys):
+    put(folder, "bigfiles/review/b.mp4")
+    st.tree = {"bigfiles/review/b.mp4": 5, "bigfiles/review/d.mp4 ": 5}
+    rules(folder, "!/bigfiles/review\n"); st.held("bigfiles/review/b.mp4")
+    assert run("unsync", "bigfiles/review/b.mp4") == 1
+    assert "bigfiles/review has to stay followed" in capsys.readouterr().err
+    assert (folder / "bigfiles/review/b.mp4").exists() and st.posts == []
+    assert (folder / ".stignore-bigfiles").read_text() == "!/bigfiles/review\n"
+
+
 def test_unsync_a_directory(folder, st, run, capsys):
     put(folder, "bigfiles/review/b.mp4"); put(folder, "bigfiles/review/sub/c.mp4"); put(folder, "bigfiles/keep.mov")
     put(folder, "bigfiles/review/sub/.syncthing.d.mp4.tmp")    # a fetch the line's removal stops
