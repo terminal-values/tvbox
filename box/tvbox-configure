@@ -10,7 +10,8 @@ cli() { syncthing cli --home="$ST" "$@"; }
 # Only TV's data syncs; code and instructions come by git.
 # The rules include .stignore-bigfiles, and Syncthing stops the whole folder
 # if an included file is missing, so make sure it exists first.
-tvbox-bigfiles tidy
+# If tidy fails, still leave an (empty) file: no file would stop all sync.
+tvbox-bigfiles tidy || : >> "$INSIDE/.stignore-bigfiles"
 cp /etc/tvbox/stignore "$INSIDE/.stignore"
 
 # Commits carry the member's name and email (from tv join).

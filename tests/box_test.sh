@@ -82,18 +82,45 @@ else
     fail "the folder's .stignore-bigfiles is missing or not empty"
 fi
 key=$(inbox sed -n 's:.*<apikey>\(.*\)</apikey>.*:\1:p' /state/syncthing/config.xml)
-# The include is read at the next scan; give it a moment.
-i=0; err=x
-while [ $i -lt 30 ]; do
-    err=$(inbox curl -s --noproxy '*' -H "X-API-Key: $key" \
-        "http://127.0.0.1:8384/rest/db/status?folder=terminalvalues" | jq -r '.error' 2>/dev/null)
-    [ -z "$err" ] && break
-    i=$((i + 1)); sleep 1
-done
-if [ -z "$err" ]; then
+stapi() { inbox curl -sf --noproxy '*' -H "X-API-Key: $key" "$@"; }
+# Asks for a scan, waits for the folder to be idle again, and prints the
+# folder's `error` (empty when fine). Prints "NOANSWER" if Syncthing gave
+# no usable answer, so a dead API can't pass for a clean folder.
+folder_error() {
+    stapi -X POST "http://127.0.0.1:8384/rest/db/scan?folder=terminalvalues" >/dev/null 2>&1
+    n=0; st=
+    while [ $n -lt 40 ]; do
+        body=$(stapi "http://127.0.0.1:8384/rest/db/status?folder=terminalvalues" 2>/dev/null)
+        st=$(printf '%s' "$body" | jq -r '.state // empty' 2>/dev/null)
+        # An error state ("error") is also settled; "scanning" and so on aren't.
+        case $st in idle|error) break ;; esac
+        n=$((n + 1)); sleep 1
+    done
+    if [ -z "$st" ] || ! printf '%s' "$body" | jq -e 'has("error")' >/dev/null 2>&1; then
+        echo NOANSWER; return
+    fi
+    printf '%s' "$body" | jq -r '.error'
+}
+err=$(folder_error)
+if [ "$err" = "" ]; then
     ok "Syncthing reads the folder's ignore rules, include and all"
 else
     fail "Syncthing's folder error: $err"
+fi
+# The same check must be able to fail: without the included file Syncthing
+# stops the folder; tidy puts the file back.
+\rm -f "$FOLDER/.stignore-bigfiles"
+err=$(folder_error)
+case $err in
+    ""|NOANSWER) fail "with .stignore-bigfiles missing, the folder's error is '$err', want one naming the include" ;;
+    *) ok "without .stignore-bigfiles Syncthing stops the folder ($err)" ;;
+esac
+inbox tvbox-bigfiles tidy >/dev/null 2>&1
+err=$(folder_error)
+if [ "$err" = "" ] && [ -f "$FOLDER/.stignore-bigfiles" ]; then
+    ok "tvbox-bigfiles tidy puts the file back and the folder recovers"
+else
+    fail "after tidy the folder's error is '$err'"
 fi
 if inbox grep -q 'ProxyCommand tailscale nc %h %p' /state/home/.ssh/config 2>/dev/null &&
    inbox grep -q 'User tvtest' /state/home/.ssh/config &&
