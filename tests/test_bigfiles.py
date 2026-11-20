@@ -1427,3 +1427,32 @@ def test_checkup_with_syncthing_down_is_a_warning_and_exit_0(folder, st, run, ca
     res = json.loads(capsys.readouterr().out)
     assert res == {"id": "bigfiles", "status": "warning",
                    "message": "Not checked: the box's Syncthing isn't answering.", "fix": None}
+
+
+# --- status, for tvbox-status ------------------------------------------------
+
+def test_status_counts_big_files_and_recent_sweeps(folder, state, st, run, capsys):
+    set_up_listing(folder, st)
+    st.need = [("bigfiles/review/cut.mp4", 800_000_000), ("doc/a.md", 10), ("bigfiles/broll/sf-skyline.mov", 1_200_000_000)]
+    st.remote_need = {"bigfiles/new/d.mov", "doc/b.md"}
+    now = int(time.time())
+    (state / "bigfiles-swept.log").write_text(
+        json.dumps({"at": now - 2 * 3600, "from": "doc/talks/x.mp4", "to": "bigfiles/doc/talks/x.mp4"}) + "\n"
+        "not json at all\n"
+        + json.dumps({"at": now - 2 * 86400, "from": "doc/old.mp4", "to": "bigfiles/doc/old.mp4"}) + "\n")
+    assert run("status") == 0
+    assert json.loads(capsys.readouterr().out) == {
+        "total": 4, "need_files": 2, "need_bytes": 2_000_000_000, "need_human": "2.0 GB",
+        "sending": 1, "swept": [{"from": "doc/talks/x.mp4", "to": "bigfiles/doc/talks/x.mp4"}]}
+
+
+def test_status_without_a_log_or_big_files(state, st, run, capsys):
+    assert run("status") == 0
+    assert json.loads(capsys.readouterr().out) == {
+        "total": 0, "need_files": 0, "need_bytes": 0, "need_human": "0 B", "sending": 0, "swept": []}
+
+
+def test_status_with_syncthing_down_prints_nothing_and_exits_3(st, run, capsys):
+    st.down()
+    assert run("status") == 3
+    assert capsys.readouterr().out == ""

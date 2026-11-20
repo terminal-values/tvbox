@@ -24,6 +24,7 @@ case $state in
 esac
 
 connected=false shared=false need=0 need_bytes=0 global=0 sending=0
+big=null swept='[]' big_need=0 big_bytes=0 big_sending=0 big_total=0 big_human=
 if [ "$tailnet" != offline ]; then
     key=$(sed -n 's:.*<apikey>\(.*\)</apikey>.*:\1:p' "$ST/config.xml" 2>/dev/null)
     api() { curl -fsS --noproxy '*' -H "X-API-Key: $key" "http://127.0.0.1:8384/rest/$1" 2>/dev/null; }
@@ -41,19 +42,39 @@ if [ "$connected" = true ]; then
         need_bytes=$(field "$local" .needBytes)
         global=$(field "$local" .globalFiles)
         sending=$(field "$remote" .needItems)
+        # Big files come slowly; no answer from tvbox-bigfiles means no information.
+        if b=$(tvbox-bigfiles status 2>/dev/null) &&
+            [ "$(printf '%s' "$b" | jq -r '[.total, .need_files, .need_bytes, .sending] | all(type == "number")' 2>/dev/null)" = true ]; then
+            big=$(printf '%s' "$b" | jq -c '{total, need_files, need_bytes, sending}')
+            swept=$(printf '%s' "$b" | jq -c '[.swept[]? | {from, to}]' 2>/dev/null) || swept='[]'
+            big_total=$(field "$big" .total)
+            big_need=$(field "$big" .need_files)
+            big_bytes=$(field "$big" .need_bytes)
+            big_sending=$(field "$big" .sending)
+            big_human=$(printf '%s' "$b" | jq -r '.need_human // empty')
+        fi
     fi
 fi
 # TV's folder is never empty: none at all means tvhome's list hasn't come yet.
 waiting=false
 [ "$shared" = true ] && [ "$need" -eq 0 ] && [ "$global" -eq 0 ] && waiting=true
 
+# The documents' share: the totals less the big files', never below zero.
+less() { r=$(( $1 - $2 )); [ "$r" -ge 0 ] || r=0; echo "$r"; }
+doc_files=$(less "$global" "$big_total")
+doc_need=$(less "$need" "$big_need")
+doc_bytes=$(less "$need_bytes" "$big_bytes")
+doc_sending=$(less "$sending" "$big_sending")
+
 if [ "$json" = yes ]; then
     jq -n --arg tailnet "$tailnet" --argjson connected "$connected" --argjson shared "$shared" \
         --argjson waiting "$waiting" --argjson files "$global" --argjson need "$need" \
         --argjson need_bytes "$need_bytes" --argjson sending "$sending" \
+        --argjson big "$big" --argjson swept "$swept" \
         '{tailnet: $tailnet, sync: {connected: $connected, shared: $shared,
           waiting_for_list: $waiting, files: $files, need_files: $need,
-          need_bytes: $need_bytes, sending: $sending}}'
+          need_bytes: $need_bytes, sending: $sending,
+          big: $big, swept: $swept}}'
     exit 0
 fi
 
@@ -83,13 +104,17 @@ if [ "$shared" != true ]; then
     echo "Connected to TVhome, but it hasn't shared the TVhome Folder with this box yet: ask Danny."
     exit "$bad"
 fi
-if [ "$need" -gt 0 ]; then
-    mb=$(printf '%s' "$need_bytes" | jq -r '(. / 1048576 * 10 | round / 10)')
-    echo "Getting TV's documents from TVhome: $need of $global files to go ($mb MB)."
+if [ "$doc_need" -gt 0 ]; then
+    mb=$(printf '%s' "$doc_bytes" | jq -r '(. / 1048576 * 10 | round / 10)')
+    echo "Getting TV's documents from TVhome: $doc_need of $doc_files files to go ($mb MB)."
 fi
-[ "$sending" -gt 0 ] && echo "Sending your changes to TVhome: $sending files to go."
-if [ "$need" -eq 0 ] && [ "$sending" -eq 0 ]; then
+[ "$doc_sending" -gt 0 ] && echo "Sending your changes to TVhome: $doc_sending files to go."
+if [ "$doc_need" -eq 0 ] && [ "$doc_sending" -eq 0 ]; then
     if [ "$waiting" = true ]; then echo "Waiting for TVhome's list of TV's documents."
-    else echo "Up to date with TVhome ($global files)."; fi
+    else echo "Up to date with TVhome ($doc_files files)."; fi
 fi
+plural() { if [ "$1" -eq 1 ]; then echo "1 big file"; else echo "$1 big files"; fi; }
+[ "$big_need" -gt 0 ] && echo "Fetching $(plural "$big_need") ($big_human to go)."
+[ "$big_sending" -gt 0 ] && echo "Sending $(plural "$big_sending") to TVhome."
+printf '%s' "$swept" | jq -r '.[] | "Moved \(.from) into bigfiles/ and left a link in its place."' 2>/dev/null
 exit "$bad"

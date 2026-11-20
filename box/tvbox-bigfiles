@@ -309,6 +309,41 @@ def list_files(as_json):
     return 0
 
 
+def swept_lately(state, within=86400):
+    """The sweeps of the last day, from the log the sweep appends to: [{"from", "to"}].
+    A line that isn't a sweep's record is skipped."""
+    out, now = [], time.time()
+    try:
+        with open(os.path.join(state, "bigfiles-swept.log"), encoding="utf-8", errors="replace") as f:
+            lines = f.read().splitlines()
+    except OSError:
+        return out
+    for line in lines:
+        try:
+            e = json.loads(line)
+            if now - within <= float(e["at"]) <= now + within and isinstance(e["from"], str) \
+                    and isinstance(e["to"], str):
+                out.append({"from": e["from"], "to": e["to"]})
+        except (ValueError, KeyError, TypeError):
+            continue
+    return out
+
+
+def status():
+    """What tvbox-status needs about big files, as JSON. Takes no lock: it reads
+    only Syncthing and the sweep's log."""
+    _, state = _where()
+    api = Syncthing()
+    total = len(api.browse())
+    need = [(p, z) for p, z in api.need() if p.startswith("bigfiles/")]
+    sending = sum(1 for p in api.remote_need() if p.startswith("bigfiles/"))
+    need_bytes = sum(z for _, z in need)
+    print(json.dumps({"total": total, "need_files": len(need), "need_bytes": need_bytes,
+                      "need_human": human(need_bytes), "sending": sending,
+                      "swept": swept_lately(state)}))
+    return 0
+
+
 def resolve(folder, rel):
     """The big file a path names: itself, or where its symlink points. Never touches the target."""
     path = rel
@@ -967,6 +1002,11 @@ def main(argv):
         except Unreachable:
             print("The box's Syncthing isn't answering yet. Try again in a minute.", file=sys.stderr)
             return 3
+    if argv == ["status"]:
+        try:
+            return status()
+        except Unreachable:
+            return 3
     if argv and argv[0] == "sync":
         return sync(argv[1:])
     if argv and argv[0] == "unsync":
@@ -986,7 +1026,7 @@ def main(argv):
         watch()
         return 0
     print("usage: tvbox-bigfiles tidy | list [--json] | sync [--wait] PATH... | unsync PATH..."
-          " | pass | watch | doctor", file=sys.stderr)
+          " | status | pass | watch | doctor", file=sys.stderr)
     return 2
 
 
