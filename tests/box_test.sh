@@ -240,8 +240,8 @@ fi
 # says so rather than hanging.
 doc=$(inbox tvbox-doctor --json 2>/dev/null)
 if [ "$(printf '%s' "$doc" | jq -r '[.results[].id] | join(" ")' 2>/dev/null)" = \
-     "tailnet route tvhome-ssh tvhome-pages tvhome-sync sync-errors folder stignore age-key recipient disk-box" ]; then
-    ok "tvbox-doctor gives all eleven of the box's checks"
+     "tailnet route tvhome-ssh tvhome-pages tvhome-sync sync-errors folder stignore bigfiles age-key recipient disk-box" ]; then
+    ok "tvbox-doctor gives all twelve of the box's checks"
 else
     fail "tvbox-doctor said: $doc"
 fi

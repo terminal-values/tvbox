@@ -1257,3 +1257,125 @@ def test_sweep_starts_each_pass_with_no_remembered_comparisons(folder, st, run, 
     monkeypatch.setattr(bf.filecmp, "clear_cache", lambda: (cleared.append(1), clear()))
     assert run("pass") == 0 and run("pass") == 0
     assert len(cleared) == 2
+
+
+# --- doctor: the check-up's big files check ---------------------------------
+
+@pytest.fixture
+def checkup(folder, state, st, run, capsys, monkeypatch):
+    monkeypatch.setenv("TVBOX_STIGNORE", str(ROOT / "box" / "stignore"))
+    monkeypatch.setenv("TVBOX_BIG_BYTES", "1000")
+
+    def go():
+        assert run("doctor") == 0
+        lines = capsys.readouterr().out.splitlines()
+        assert len(lines) == 1
+        res = json.loads(lines[0])
+        assert res["id"] == "bigfiles" and res["fix"] is None
+        return res
+    return go
+
+
+def test_checkup_with_no_bigfiles_at_all_is_ok(checkup):
+    res = checkup()
+    assert res["status"] == "ok" and res["message"] == "Big files: 0 here, 0 on TVhome."
+
+
+def test_checkup_counts_what_is_here_and_what_tvhome_has(folder, st, checkup):
+    set_up_listing(folder, st)
+    res = checkup()
+    # tv-talk-3 and d.mov are whole on this disk; the other two aren't
+    assert res["status"] == "ok" and res["message"] == "Big files: 2 here, 4 on TVhome."
+
+
+def test_checkup_names_a_big_file_in_a_document_directory(folder, checkup):
+    sparse(folder / "doc/b.mov", 2000)
+    sparse(folder / "users/sam/a.mov", 2000)
+    sparse(folder / "doc/small.txt", 10)
+    res = checkup()
+    assert res["status"] == "warning"
+    assert res["message"] == ("2 files over 10 MB sync to every member; the first is doc/b.mov. "
+                              "Move them into bigfiles/.")
+
+
+def test_checkup_does_not_count_a_symlink_or_follow_one(folder, checkup, tmp_path):
+    sparse(folder / "bigfiles/a.mov", 2000)
+    (folder / "doc").mkdir()
+    os.symlink("../bigfiles/a.mov", folder / "doc/a.mov")
+    sparse(tmp_path / "elsewhere/x.mov", 2000)
+    os.symlink(tmp_path / "elsewhere", folder / "users")
+    res = checkup()
+    assert "over 10 MB" not in res["message"]
+
+
+def test_checkup_says_what_could_not_be_moved(folder, state, checkup):
+    (state / "bigfiles-stuck.json").write_text(json.dumps(["doc/b.mov"]))
+    res = checkup()
+    assert res["status"] == "warning"
+    assert res["message"] == "doc/b.mov couldn't be moved into bigfiles/: a different file is already there."
+
+
+def test_checkup_with_an_empty_stuck_list_is_ok(state, checkup):
+    (state / "bigfiles-stuck.json").write_text("[]")
+    assert checkup()["status"] == "ok"
+
+
+def test_checkup_names_a_link_to_a_file_tvhome_doesnt_have(folder, st, checkup):
+    st.tree = {"bigfiles/a.mov": 5}
+    (folder / "doc").mkdir()
+    os.symlink("../bigfiles/a.mov", folder / "doc/ok.mov")
+    os.symlink("../bigfiles/lost.mov", folder / "doc/lost.mov")
+    res = checkup()
+    assert res["status"] == "warning"
+    assert res["message"] == "doc/lost.mov links to a big file TVhome doesn't have."
+
+
+def test_checkup_counts_conflict_copies(folder, st, checkup):
+    sparse(folder / "bigfiles/b.sync-conflict-20260101-000000-ABC.mov", 5)
+    sparse(folder / "bigfiles/a/x.sync-conflict-20260102-000000-ABC.mov", 5)
+    res = checkup()
+    assert res["status"] == "warning"
+    assert res["message"] == ("2 conflict copies in bigfiles/; the first is "
+                              "bigfiles/a/x.sync-conflict-20260102-000000-ABC.mov. "
+                              "Delete the one that isn't wanted.")
+
+
+def test_checkup_warns_of_a_file_that_will_never_sync_but_not_a_ds_store(folder, checkup):
+    sparse(folder / "bigfiles/.DS_Store", 5)
+    sparse(folder / "bigfiles/a/.ds_store", 5)
+    assert checkup()["status"] == "ok"
+    sparse(folder / "bigfiles/notes/CLAUDE.md", 5)
+    res = checkup()
+    assert res["status"] == "warning"
+    assert res["message"] == ("bigfiles/notes/CLAUDE.md will never sync: "
+                              "TV keeps names like that out of Syncthing.")
+
+
+def test_checkup_counts_lines_that_arent_tvs(folder, checkup):
+    (folder / ".stignore-bigfiles").write_text("!/bigfiles/a.mov\n!/src\n*\n")
+    res = checkup()
+    assert res["status"] == "warning"
+    assert res["message"] == "The list of this box's big files had 2 lines that aren't TV's; they're ignored."
+
+
+def test_checkup_joins_its_sentences_in_order(folder, state, st, checkup):
+    st.tree = {}
+    sparse(folder / "doc/b.mov", 2000)
+    (state / "bigfiles-stuck.json").write_text(json.dumps(["doc/c.mov"]))
+    (folder / "doc").mkdir(exist_ok=True)
+    os.symlink("../bigfiles/lost.mov", folder / "doc/lost.mov")
+    sparse(folder / "bigfiles/a.sync-conflict-1.mov", 5)
+    sparse(folder / "bigfiles/AGENTS.md", 5)
+    (folder / ".stignore-bigfiles").write_text("!/src\n")
+    msg = checkup()["message"]
+    marks = ["files over 10 MB", "couldn't be moved", "links to a big file", "conflict copies",
+             "will never sync", "aren't TV's"]
+    assert [msg.index(m) for m in marks] == sorted(msg.index(m) for m in marks)
+
+
+def test_checkup_with_syncthing_down_is_a_warning_and_exit_0(folder, st, run, capsys, monkeypatch):
+    st.down()
+    assert run("doctor") == 0
+    res = json.loads(capsys.readouterr().out)
+    assert res == {"id": "bigfiles", "status": "warning",
+                   "message": "Not checked: the box's Syncthing isn't answering.", "fix": None}

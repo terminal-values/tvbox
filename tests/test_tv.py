@@ -955,9 +955,9 @@ def test_the_apps_own_update_options_still_work(box, tmp_path):
 BOX_DOCTOR = json.dumps({"results": [
     {"id": i, "status": "ok", "message": f"{i} is fine", "fix": None}
     for i in ["tailnet", "route", "tvhome-ssh", "tvhome-pages", "tvhome-sync", "sync-errors",
-              "folder", "stignore", "age-key", "recipient", "disk-box"]]})
+              "folder", "stignore", "bigfiles", "age-key", "recipient", "disk-box"]]})
 ALL_IDS = ["runtime", "box", "image", "tailnet", "route", "tvhome-ssh", "tvhome-pages",
-           "tvhome-sync", "sync-errors", "folder", "stignore", "age-key", "recipient",
+           "tvhome-sync", "sync-errors", "folder", "stignore", "bigfiles", "age-key", "recipient",
            "disk-box", "disk-mac", "port", "links", "newer-box"]
 
 

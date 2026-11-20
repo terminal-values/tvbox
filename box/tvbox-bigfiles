@@ -17,6 +17,7 @@ Every read-modify-write of it holds a flock on $TVBOX_STATE/bigfiles.lock.
     tvbox-bigfiles pass     give a line to each file under bigfiles/ that has none,
                             and move big files out of the document directories
     tvbox-bigfiles watch    a pass every minute, for as long as the box runs
+    tvbox-bigfiles doctor   the check-up's big files check, as one line of JSON
 """
 import fcntl
 import filecmp
@@ -851,6 +852,89 @@ def watch(passes=None):
         done += 1
 
 
+DOC_DIRS = SWEPT + ("site", "www")  # where a big file is out of place
+
+
+def _walk(folder, tops):
+    """(rel, full) of each non-directory under the named directories, never
+    through a symlinked directory."""
+    for top in tops:
+        full = os.path.join(folder, top)
+        if os.path.islink(full) or not os.path.isdir(full):
+            continue
+        for root, dirs, names in os.walk(full):
+            dirs.sort()
+            for name in sorted(names):
+                path = os.path.join(root, name)
+                yield os.path.relpath(path, folder), path
+
+
+def _stuck(state):
+    try:
+        with open(os.path.join(state, "bigfiles-stuck.json"), encoding="utf-8") as f:
+            found = json.load(f)
+    except (OSError, ValueError):
+        return []
+    return [p for p in found if isinstance(p, str)] if isinstance(found, list) else []
+
+
+def check_up():
+    """The check-up's big files check: one result, as a dict."""
+    folder, state = _where()
+    try:
+        tree = Syncthing().browse()
+    except Unreachable:
+        return {"id": "bigfiles", "status": "warning",
+                "message": "Not checked: the box's Syncthing isn't answering.", "fix": None}
+    big = _env_number("TVBOX_BIG_BYTES", 10485760)
+    over, links = [], []
+    for rel, path in _walk(folder, DOC_DIRS):
+        if TEMP.match(os.path.basename(rel)) or never_syncs(rel):
+            continue
+        try:
+            st = os.lstat(path)
+        except OSError:
+            continue
+        if stat.S_ISREG(st.st_mode) and st.st_size > big:
+            over.append(rel)
+        elif stat.S_ISLNK(st.st_mode):
+            try:
+                target = resolve(folder, rel)
+            except ValueError:
+                continue  # it doesn't point into bigfiles/
+            if target not in tree and not any(f.startswith(target + "/") for f in tree):
+                links.append(rel)
+    conflicts, never = [], []
+    for rel, path in _walk(folder, ["bigfiles"]):
+        if ".sync-conflict-" in os.path.basename(rel):
+            conflicts.append(rel)
+        if never_syncs(rel) and os.path.basename(rel).lower() != ".ds_store":
+            never.append(rel)
+    over, links, conflicts, never = sorted(over), sorted(links), sorted(conflicts), sorted(never)
+    with Rules(folder, state) as rules:
+        dropped = len(rules.dropped)
+        here = sum(1 for rel in tree
+                   if state_of(folder, rules, set(), rel, tree[rel])[0] in ("here", "sending"))
+    said = []
+    if over:
+        said.append("%d files over 10 MB sync to every member; the first is %s. "
+                    "Move them into bigfiles/." % (len(over), over[0]))
+    said += ["%s couldn't be moved into bigfiles/: a different file is already there." % p
+             for p in _stuck(state)]
+    said += ["%s links to a big file TVhome doesn't have." % p for p in links]
+    if conflicts:
+        said.append("%d conflict copies in bigfiles/; the first is %s. "
+                    "Delete the one that isn't wanted." % (len(conflicts), conflicts[0]))
+    said += ["%s will never sync: TV keeps names like that out of Syncthing." % p for p in never]
+    if dropped:
+        said.append("The list of this box's big files had %d lines that aren't TV's; "
+                    "they're ignored." % dropped)
+    if said:
+        return {"id": "bigfiles", "status": "warning", "message": " ".join(said), "fix": None}
+    return {"id": "bigfiles", "status": "ok",
+            "message": "Big files: %d here, %d on TVhome." % (here, len(tree)), "fix": None}
+
+
 def tidy():
     with Rules(*_where()) as rules:
         rules.save()
@@ -877,11 +961,14 @@ def main(argv):
             print("The box's Syncthing isn't answering yet. Try again in a minute.", file=sys.stderr)
             return 3
         return 0
+    if argv == ["doctor"]:
+        print(json.dumps(check_up()))
+        return 0
     if argv == ["watch"]:
         watch()
         return 0
     print("usage: tvbox-bigfiles tidy | list [--json] | sync [--wait] PATH... | unsync PATH..."
-          " | pass | watch", file=sys.stderr)
+          " | pass | watch | doctor", file=sys.stderr)
     return 2
 
 

@@ -14,7 +14,7 @@ SECRET = "AGE-SECRET-KEY-1QQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQ
 PUBLIC = "age1sampleq7pqkjj6m9n4s5a4lxkq9r6x8xsg4n5q8t3vhvvqyvwqs2uqqa"
 
 BOX_IDS = ["tailnet", "route", "tvhome-ssh", "tvhome-pages", "tvhome-sync", "sync-errors",
-           "folder", "stignore", "age-key", "recipient", "disk-box"]
+           "folder", "stignore", "bigfiles", "age-key", "recipient", "disk-box"]
 
 
 def fake(bin_, name, script):
@@ -38,6 +38,12 @@ case $url in
   *folder/errors*) printf '{"errors": %s}' "${FAKE_ERRORS:-null}" ;;
   *) exit 22 ;;
 esac''')
+    # tvbox-bigfiles doctor: one line of JSON, as the real one prints.
+    fake(bin_, "tvbox-bigfiles", '''[ "$1" = doctor ] || exit 2
+if [ "${FAKE_BIGFILES+set}" ]; then printf '%s' "$FAKE_BIGFILES"
+else printf '%s' '{"id": "bigfiles", "status": "ok", "message": "Big files: 0 here, 0 on TVhome.", "fix": null}'; fi
+[ -z "${FAKE_BIGFILES-x}" ] || echo
+exit "${FAKE_BIGFILES_EXIT:-0}"''')
     home, inside, secrets = tmp_path / "home", tmp_path / "folder", tmp_path / "secrets"
     (home / ".passage").mkdir(parents=True)
     (home / ".passage/identities").write_text(SECRET + "\n")
@@ -110,3 +116,16 @@ def test_a_changed_stignore_is_a_warning(doctor):
 def test_never_prints_the_age_key(doctor):
     r, res = doctor()
     assert "AGE-SECRET-KEY" not in r.stdout + r.stderr
+
+
+@pytest.mark.parametrize("fakes", [{"bigfiles_exit": "3"}, {"bigfiles": ""}])
+def test_bigfiles_check_that_cant_run_is_a_warning(doctor, fakes):
+    r, res = doctor(**fakes)
+    assert list(res) == BOX_IDS
+    assert res["bigfiles"]["status"] == "warning"
+    assert res["bigfiles"]["message"] == "Not checked: the box couldn't check its big files."
+
+
+def test_bigfiles_result_is_passed_on(doctor):
+    r, res = doctor(bigfiles='{"id": "bigfiles", "status": "warning", "message": "x", "fix": null}')
+    assert res["bigfiles"]["status"] == "warning" and res["bigfiles"]["message"] == "x"

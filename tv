@@ -530,7 +530,7 @@ cmd_doctor() {
         results="$results$inside,"
     else
         for id in tailnet route tvhome-ssh tvhome-pages tvhome-sync sync-errors folder stignore \
-                  age-key recipient disk-box; do
+                  bigfiles age-key recipient disk-box; do
             dadd "$id" warning "$why"
         done
     fi
