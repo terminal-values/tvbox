@@ -456,14 +456,26 @@ def unsync(args):
         return 3
 
 
+def _seen(path):
+    """What would show an edit: size and modification time, or None if it's gone."""
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    return st.st_size, st.st_mtime_ns
+
+
 def _unsync(folder, rules, api, args, targets):
     files = {t: files_on_disk(folder, t) for t in targets}
 
     # 1. TVhome must have every file, at this box's version, before anything changes.
+    # What each file looked like is noted first, so an edit from here on keeps it.
+    seen = {}
     if any(files.values()):
         tvhome_id = api._tvhome_id()
         for arg, t in zip(args, targets):
             for f in files[t]:
+                seen[f] = _seen(os.path.join(folder, f))
                 if not tvhome_has(api.file(f), tvhome_id):
                     print("TVhome doesn't have all of %s yet (it's still uploading, or this computer"
                           " is offline). Nothing was removed." % arg, file=sys.stderr)
@@ -519,14 +531,23 @@ def _unsync(folder, rules, api, args, targets):
             break
         time.sleep(max(0, min(POLL, end - time.monotonic())))
 
-    # 4. Delete what Syncthing has let go of, then the directories that leaves empty.
+    # 4. Delete what Syncthing has let go of, unless it has changed since the check,
+    # then the directories that leaves empty.
+    removed, changed = set(), []
     for f in pending:
         if f in ignored:
-            try:
-                os.remove(os.path.join(folder, f))
-            except FileNotFoundError:
-                pass
-    dirs = {os.path.dirname(f) for f in ignored}
+            now = _seen(os.path.join(folder, f))
+            if now is None:
+                removed.add(f)          # already gone
+            elif now != seen[f]:
+                changed.append(f)
+            else:
+                try:
+                    os.remove(os.path.join(folder, f))
+                except FileNotFoundError:
+                    pass
+                removed.add(f)
+    dirs = {os.path.dirname(f) for f in removed}
     for t in gone:
         full = os.path.join(folder, t)
         if os.path.isdir(full) and not os.path.islink(full):
@@ -536,13 +557,15 @@ def _unsync(folder, rules, api, args, targets):
         while d.startswith("bigfiles/") and _prune(folder, rules, d):
             d = os.path.dirname(d)
 
-    if ignored:
+    if removed:
         print("Removed your copy. TVhome still has it.")
+    for f in changed:
+        print("%s changed while it was being removed, so it was kept." % f, file=sys.stderr)
     stuck = [arg for arg, t in here if any(f not in ignored for f in files[t])]
     for arg in stuck:
         print("Syncthing hasn't let go of %s, so it wasn't removed. Try again in a minute." % arg,
               file=sys.stderr)
-    return 1 if stuck else 0
+    return 1 if stuck or changed else 0
 
 
 def tidy():
