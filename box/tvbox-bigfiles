@@ -14,10 +14,12 @@ Every read-modify-write of it holds a flock on $TVBOX_STATE/bigfiles.lock.
                             fetch a big file, or a directory of them
     tvbox-bigfiles unsync PATH...
                             remove this computer's copy, once TVhome has it
-    tvbox-bigfiles pass     give a line to each file under bigfiles/ that has none
+    tvbox-bigfiles pass     give a line to each file under bigfiles/ that has none,
+                            and move big files out of the document directories
     tvbox-bigfiles watch    a pass every minute, for as long as the box runs
 """
 import fcntl
+import filecmp
 import functools
 import http.client
 import json
@@ -664,11 +666,146 @@ def _unsync(folder, rules, api, args, targets):
 
 INTERVAL = 60  # seconds between passes, for watch
 SYNCTHING_OWN = {".stfolder", ".stversions"}
+SWEPT = ("doc", "users", "entity", "ledger")  # the document directories
+
+
+def _env_number(name, default):
+    try:
+        return float(os.environ.get(name, default))
+    except ValueError:
+        return float(default)
+
+
+def _candidates(folder, big, settle):
+    """The big, settled regular files a member has put in the document directories:
+    (rel, lstat) for each, never through a symlink, and none that never sync."""
+    now = time.time()
+    for top in SWEPT:
+        full = os.path.join(folder, top)
+        if os.path.islink(full) or not os.path.isdir(full):
+            continue
+        for root, dirs, names in os.walk(full):  # doesn't descend into symlinked directories
+            dirs.sort()
+            for name in sorted(names):
+                path = os.path.join(root, name)
+                rel = os.path.relpath(path, folder)
+                if TEMP.match(name) or never_syncs(rel):
+                    continue
+                try:
+                    st = os.lstat(path)
+                except OSError:
+                    continue
+                if (stat.S_ISREG(st.st_mode) and st.st_size > big
+                        and (settle <= 0 or now - st.st_mtime >= settle)):
+                    yield rel, st
+
+
+def _made_here(answer, me):
+    """Whether Syncthing's record says this box made the file, or it has none."""
+    if answer is None:
+        return True
+    local = answer.get("local") if isinstance(answer, dict) else None
+    return isinstance(local, dict) and local.get("modifiedBy") == me
+
+
+def _same(st, path):
+    """Whether path is still the file st was taken of."""
+    now = os.lstat(path)
+    return (now.st_ino, now.st_size, now.st_mtime_ns) == (st.st_ino, st.st_size, st.st_mtime_ns)
+
+
+def _symlink_over(path, link, st, rename_to=None):
+    """Put a symlink to link at path in one step, so the name is never missing,
+    first renaming the file to rename_to if given. The symlink is made under a
+    name Syncthing ignores, so no scan can send it half-made. If the file has
+    changed since st was taken of it, nothing changes and OSError is raised."""
+    head, name = os.path.split(path)
+    tmp = os.path.join(head, ".syncthing.%s.tvsweep.tmp" % name)
+    if os.path.islink(tmp):
+        os.remove(tmp)  # left by a sweep that was cut short
+    os.symlink(link, tmp)
+    try:
+        if not _same(st, path):
+            raise OSError("it changed while it was being moved")
+        if rename_to is not None:
+            os.rename(path, rename_to)
+    except BaseException:
+        os.remove(tmp)
+        raise
+    os.replace(tmp, path)
+
+
+def _move_out(folder, rules, rel, target, st):
+    """Move one file to its target and leave a symlink. Whether it moved;
+    False means a different file is already at the target."""
+    src, dst = os.path.join(folder, rel), os.path.join(folder, target)
+    parts = target.split("/")
+    if any(os.path.islink(os.path.join(folder, *parts[:i])) for i in range(1, len(parts))):
+        # The target would be somewhere else, perhaps the file itself.
+        raise OSError("there is a link on the way to %s" % target)
+    link = os.path.relpath(target, os.path.dirname(rel))
+    if os.path.lexists(dst):
+        if not (_regular(dst) and filecmp.cmp(src, dst, shallow=False)):
+            return False
+        rules.add(target)
+        _symlink_over(src, link, st)
+        return True
+    rules.add(target)  # before anything moves: this box keeps and sends the target
+    os.makedirs(os.path.dirname(dst), exist_ok=True)
+    try:
+        os.link(src, dst)
+    except OSError:
+        _symlink_over(src, link, st, rename_to=dst)  # no hard links here
+        return True
+    _symlink_over(src, link, st)
+    return True
+
+
+def sweep(rules, st):
+    """Move each big file a member has put in a document directory to the same
+    path under bigfiles/, leaving a relative symlink in its place. Only files
+    this box made: another box's file is that box's to move. The (from, to)
+    pairs moved. Run under the lock; the caller saves the lines it adds."""
+    folder, state = _where()
+    big = _env_number("TVBOX_BIG_BYTES", 10485760)
+    settle = _env_number("TVBOX_SETTLE", 60)
+    moved, stuck, me = [], [], None
+    for rel, info in list(_candidates(folder, big, settle)):
+        target = "bigfiles/" + rel
+        try:
+            to_line(target)
+        except ValueError:
+            continue  # a name the list can't hold
+        try:
+            if me is None:
+                me = st.my_short_id()
+            if not _made_here(st.file(rel), me):
+                continue
+        except Unreachable:
+            break  # nothing more can be checked; what moved is saved by the pass
+        try:
+            if not _move_out(folder, rules, rel, target, info):
+                stuck.append(rel)
+                continue
+            moved.append((rel, target))
+            with open(os.path.join(state, "bigfiles-swept.log"), "a", encoding="utf-8") as f:
+                f.write(json.dumps({"at": int(time.time()), "from": rel, "to": target}) + "\n")
+        except OSError as e:
+            print("Couldn't move %s to bigfiles/: %s" % (rel, e), file=sys.stderr)
+    try:
+        tmp = os.path.join(state, "bigfiles-stuck.json.tmp")
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(stuck, f)
+        os.replace(tmp, os.path.join(state, "bigfiles-stuck.json"))
+    except OSError as e:
+        print("Couldn't write bigfiles-stuck.json: %s" % e, file=sys.stderr)
+    return moved
 
 
 def one_pass():
     """Give a line to every file a member has put under bigfiles/ that no line
-    covers, so that what's on disk is shared. The number of lines added."""
+    covers, so that what's on disk is shared, then sweep the big files out of
+    the document directories. The number of lines the first step added."""
     folder, state = _where()
     api = Syncthing()
     try:
@@ -685,8 +822,8 @@ def one_pass():
                     added += 1
             except ValueError:
                 pass  # a name no line can hold
-        # Task 7: the sweep runs here, sweep(rules, api), under the same lock.
-        if rules.save():
+        moved = sweep(rules, api)
+        if rules.save() or moved:
             api.scan()
     return added
 

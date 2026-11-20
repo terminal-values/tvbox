@@ -499,10 +499,12 @@ def test_sync_wait_returns_when_the_file_is_whole(folder, st, run, capsys, monke
         "Fetching 1 file, 5 B. tv sync shows progress.\nFetched.\n")
 
 
-def put(folder, rel, data="12345"):
+def put(folder, rel, data="12345", size=None):
+    """A file at rel holding data, or size bytes of it repeated. Its path."""
     path = folder / rel
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(data)
+    path.write_text(data if size is None else (data * size)[:size])
+    return path
 
 
 def rules(folder, text):
@@ -947,3 +949,225 @@ def test_unsync_leaves_other_files_that_never_sync(folder, st, run, capsys):
     assert (folder / "bigfiles/review/CLAUDE.md").exists()
     assert ("bigfiles/review still holds files TV never syncs (CLAUDE.md); they were left.\n"
             in capsys.readouterr().out)
+
+
+@pytest.fixture(autouse=True)
+def big_is_over_1000_bytes(monkeypatch):
+    """A file is big here over 1000 bytes, and settles in the usual minute."""
+    monkeypatch.setenv("TVBOX_BIG_BYTES", "1000")
+    monkeypatch.delenv("TVBOX_SETTLE", raising=False)
+
+
+def old(path):
+    """Set path's modification time two minutes back: long settled."""
+    then = time.time() - 120
+    os.utime(path, (then, then))
+
+
+def test_sweep_moves_a_big_file_and_leaves_a_relative_symlink(folder, state, st, run):
+    f = put(folder, "doc/talks/x.mp4", size=2000); old(f)
+    assert run("pass") == 0
+    assert os.readlink(f) == "../../bigfiles/doc/talks/x.mp4"
+    assert (folder / "bigfiles/doc/talks/x.mp4").stat().st_size == 2000
+    assert "!/bigfiles/doc/talks/x.mp4" in (folder / ".stignore-bigfiles").read_text()
+    assert json.loads((state / "bigfiles-swept.log").read_text())["from"] == "doc/talks/x.mp4"
+
+
+def test_sweep_leaves(folder, st, run):
+    small = put(folder, "doc/a.md", size=10); fresh = put(folder, "doc/new.mp4", size=2000)   # mtime now
+    theirs = put(folder, "doc/theirs.mp4", size=2000); old(theirs)
+    st.files["doc/theirs.mp4"] = {"local": {"modifiedBy": "OTHERID"}, "global": {}}
+    site = put(folder, "site/v.mp4", size=2000); old(site); www = put(folder, "www/v.mp4", size=2000); old(www)
+    link = folder / "doc/link.mp4"; os.symlink("../bigfiles/y.mp4", link)
+    assert run("pass") == 0
+    for p in (small, fresh, theirs, site, www): assert p.is_file() and not p.is_symlink()
+
+
+def test_sweep_leaves_a_file_of_exactly_the_threshold(folder, st, run):
+    f = put(folder, "doc/edge.mp4", size=1000); old(f)
+    assert run("pass") == 0
+    assert f.is_file() and not f.is_symlink() and not (folder / "bigfiles").exists()
+
+
+@pytest.mark.parametrize("answer", [{"global": {}}, {"local": {}, "global": {}},
+                                    {"local": {"modifiedBy": None}, "global": {}}])
+def test_sweep_leaves_a_file_syncthing_cant_say_this_box_made(folder, st, run, answer):
+    f = put(folder, "doc/x.mp4", size=2000); old(f)
+    st.files["doc/x.mp4"] = answer
+    assert run("pass") == 0
+    assert f.is_file() and not f.is_symlink()
+
+
+def test_sweep_leaves_temporary_names_what_never_syncs_and_unlistable_names(folder, state, st, run):
+    files = [put(folder, rel, size=2000) for rel in (
+        "doc/.syncthing.x.mp4.tmp", "doc/~syncthing~y.mp4.tmp", "doc/.syncthing.z.mp4.tvsweep.tmp",
+        "doc/talks/.DS_Store", "doc/.claude/big.bin", "doc/trailing.mp4 ")]
+    for f in files:
+        old(f)
+    assert run("pass") == 0
+    for f in files:
+        assert f.is_file() and not f.is_symlink()
+    assert not (folder / "bigfiles").exists()
+    assert not (state / "bigfiles-swept.log").exists()
+    assert json.loads((state / "bigfiles-stuck.json").read_text()) == []
+
+
+@pytest.mark.parametrize("top", ["doc", "users", "entity", "ledger"])
+def test_sweep_takes_files_from_each_document_directory(folder, st, run, top):
+    f = put(folder, top + "/sub/big.bin", size=2000); old(f)
+    assert run("pass") == 0
+    assert os.readlink(f) == "../../bigfiles/%s/sub/big.bin" % top
+
+
+def test_sweep_takes_a_file_this_box_last_changed(folder, st, run):
+    f = put(folder, "doc/talks/x.mp4", size=2000); old(f)
+    st.files["doc/talks/x.mp4"] = {"local": {"modifiedBy": st.my_id[:7]}, "global": {}}
+    assert run("pass") == 0
+    assert os.readlink(f) == "../../bigfiles/doc/talks/x.mp4"
+
+
+def test_sweep_when_the_target_is_already_the_same_file(folder, state, st, run):
+    f = put(folder, "doc/talks/x.mp4", size=2000); old(f)
+    target = put(folder, "bigfiles/doc/talks/x.mp4", size=2000)
+    assert target.stat().st_ino != f.stat().st_ino
+    assert run("pass") == 0
+    assert os.readlink(f) == "../../bigfiles/doc/talks/x.mp4"
+    assert target.is_file() and not target.is_symlink() and target.stat().st_nlink == 1
+    assert target.read_text() == "12345" * 400
+    assert (folder / ".stignore-bigfiles").read_text() == "!/bigfiles/doc/talks/x.mp4\n"
+    assert json.loads((state / "bigfiles-swept.log").read_text())["to"] == "bigfiles/doc/talks/x.mp4"
+
+
+def test_sweep_finishes_a_sweep_cut_short_after_the_hard_link(folder, st, run):
+    f = put(folder, "doc/talks/x.mp4", size=2000); old(f)
+    (folder / "bigfiles/doc/talks").mkdir(parents=True)
+    os.link(f, folder / "bigfiles/doc/talks/x.mp4")
+    assert run("pass") == 0
+    assert os.readlink(f) == "../../bigfiles/doc/talks/x.mp4"
+    assert (folder / "bigfiles/doc/talks/x.mp4").stat().st_nlink == 1
+
+
+def test_sweep_when_the_target_differs_moves_nothing(folder, state, st, run):
+    f = put(folder, "doc/talks/x.mp4", size=2000); old(f)
+    target = put(folder, "bigfiles/doc/talks/x.mp4", "other", size=2000)
+    assert run("pass") == 0
+    assert f.is_file() and not f.is_symlink() and f.read_text() == "12345" * 400
+    assert target.read_text() == "other" * 400
+    assert json.loads((state / "bigfiles-stuck.json").read_text()) == ["doc/talks/x.mp4"]
+    assert not (state / "bigfiles-swept.log").exists()
+    target.unlink()
+    assert run("pass") == 0
+    assert f.is_symlink()
+    assert json.loads((state / "bigfiles-stuck.json").read_text()) == []
+
+
+def test_sweep_a_name_with_spaces_and_brackets(folder, state, st, run):
+    f = put(folder, "doc/b roll/take [2] {final}.mov", size=2000); old(f)
+    assert run("pass") == 0
+    assert os.readlink(f) == "../../bigfiles/doc/b roll/take [2] {final}.mov"
+    assert (folder / "bigfiles/doc/b roll/take [2] {final}.mov").stat().st_size == 2000
+    assert (folder / ".stignore-bigfiles").read_text() == "!/bigfiles/doc/b roll/take \\[2\\] \\{final\\}.mov\n"
+
+
+def test_sweep_with_no_settle_time_takes_a_file_written_a_moment_ago(folder, st, run, monkeypatch):
+    monkeypatch.setenv("TVBOX_SETTLE", "0")
+    f = put(folder, "doc/new.mp4", size=2000)
+    assert run("pass") == 0
+    assert os.readlink(f) == "../bigfiles/doc/new.mp4"
+
+
+def test_sweep_renames_when_it_cant_hard_link(folder, st, run, monkeypatch):
+    f = put(folder, "doc/talks/x.mp4", size=2000); old(f)
+
+    def no_link(*args, **kw):
+        raise OSError("no hard links here")
+    monkeypatch.setattr(bf.os, "link", no_link)
+    assert run("pass") == 0
+    assert os.readlink(f) == "../../bigfiles/doc/talks/x.mp4"
+    assert (folder / "bigfiles/doc/talks/x.mp4").read_text() == "12345" * 400
+    assert not list((folder / "doc/talks").glob(".syncthing.*"))
+
+
+def test_sweep_lists_the_target_before_it_moves_anything(folder, st, run, monkeypatch):
+    f = put(folder, "doc/x.mp4", size=2000); old(f)
+    events = []
+    add, link = bf.Rules.add, bf.os.link
+
+    def logged_add(self, rel):
+        events.append(("add", rel))
+        return add(self, rel)
+
+    def logged_link(src, dst, **kw):
+        events.append(("link", os.path.relpath(dst, folder)))
+        return link(src, dst, **kw)
+    monkeypatch.setattr(bf.Rules, "add", logged_add)
+    monkeypatch.setattr(bf.os, "link", logged_link)
+    assert run("pass") == 0
+    assert events == [("add", "bigfiles/doc/x.mp4"), ("link", "bigfiles/doc/x.mp4")]
+
+
+def test_sweep_goes_on_past_a_file_it_cant_move(folder, st, run, capsys):
+    stuck = put(folder, "doc/a/x.mp4", size=2000); old(stuck)
+    put(folder, "bigfiles/doc/a", "a file where the directory would go")
+    fine = put(folder, "doc/b/y.mp4", size=2000); old(fine)
+    assert run("pass") == 0
+    assert stuck.is_file() and not stuck.is_symlink()
+    assert os.readlink(fine) == "../../bigfiles/doc/b/y.mp4"
+    err = capsys.readouterr().err
+    assert len(err.splitlines()) == 1 and "doc/a/x.mp4" in err
+
+
+def test_sweep_never_moves_a_file_through_a_linked_directory(folder, st, run, capsys):
+    f = put(folder, "doc/talks/x.mp4", size=2000); old(f)
+    (folder / "bigfiles").mkdir()
+    os.symlink("../doc", folder / "bigfiles/doc")   # bigfiles/doc/talks/x.mp4 is doc/talks/x.mp4 itself
+    assert run("pass") == 0
+    assert f.is_file() and not f.is_symlink() and f.read_text() == "12345" * 400
+    assert "doc/talks/x.mp4" in capsys.readouterr().err
+
+
+def test_sweep_doesnt_walk_a_linked_document_directory(folder, st, run, tmp_path):
+    f = put(tmp_path / "elsewhere", "x.mp4", size=2000); old(f)
+    os.symlink(str(tmp_path / "elsewhere"), folder / "doc")
+    assert run("pass") == 0
+    assert f.is_file() and not f.is_symlink()
+
+
+def test_sweep_logs_each_move_on_its_own_line(folder, state, st, run):
+    a = put(folder, "doc/a.mp4", size=2000); old(a)
+    b = put(folder, "users/me/b.mp4", size=2000); old(b)
+    start = int(time.time())
+    assert run("pass") == 0
+    got = [json.loads(line) for line in (state / "bigfiles-swept.log").read_text().splitlines()]
+    assert [(g["from"], g["to"]) for g in got] == [("doc/a.mp4", "bigfiles/doc/a.mp4"),
+                                                   ("users/me/b.mp4", "bigfiles/users/me/b.mp4")]
+    assert all(isinstance(g["at"], int) and g["at"] >= start for g in got)
+    assert bf.one_pass() == 0
+    assert len((state / "bigfiles-swept.log").read_text().splitlines()) == 2
+
+
+def test_sweep_scans_after_it_moves_a_file_even_with_no_new_line(folder, st, run):
+    f = put(folder, "doc/x.mp4", size=2000); old(f)
+    put(folder, "bigfiles/doc/x.mp4", size=2000)
+    rules(folder, "!/bigfiles/doc/x.mp4\n")
+    assert run("pass") == 0
+    assert f.is_symlink()
+    assert st.posts == ["/rest/db/scan?folder=terminalvalues"]
+
+
+def test_sweep_keeps_a_file_that_changes_while_it_is_being_moved(folder, st, run, monkeypatch, capsys):
+    f = put(folder, "doc/x.mp4", size=2000); old(f)
+    target = put(folder, "bigfiles/doc/x.mp4", size=2000)
+    cmp = bf.filecmp.cmp
+
+    def cmp_then_edit(a, b, shallow=True):
+        same = cmp(a, b, shallow=shallow)
+        with open(f, "a") as out:
+            out.write("an edit")
+        return same
+    monkeypatch.setattr(bf.filecmp, "cmp", cmp_then_edit)
+    assert run("pass") == 0
+    assert f.is_file() and not f.is_symlink() and f.read_text().endswith("an edit")
+    assert target.read_text() == "12345" * 400
+    assert not list((folder / "doc").glob(".syncthing.*"))
+    assert "changed while it was being moved" in capsys.readouterr().err
