@@ -706,6 +706,31 @@ def test_unsync_through_a_symlink_leaves_the_symlink(folder, st, run):
     assert (folder / ".stignore-bigfiles").read_text() == ""
 
 
+def test_unsync_refuses_a_path_through_a_linked_directory(folder, st, run, capsys):
+    (folder / "bigfiles").mkdir()
+    os.symlink("../doc", folder / "bigfiles/link")
+    put(folder, "doc/sub/.syncthing.notes.md.tmp")
+    rules(folder, "!/bigfiles/link/sub\n")
+    assert run("unsync", "bigfiles/link/sub") == 2
+    assert capsys.readouterr().err == (
+        "bigfiles/link/sub goes through a link, so there is nothing of bigfiles/ to remove there.\n")
+    assert (folder / "doc/sub/.syncthing.notes.md.tmp").exists()
+    assert (folder / ".stignore-bigfiles").read_text() == "!/bigfiles/link/sub\n" and st.posts == []
+
+
+def test_unsync_leaves_a_linked_directory_inside_alone(folder, st, run):
+    put(folder, "bigfiles/review/b.mp4")
+    put(folder, "doc/stuff/.syncthing.x.md.tmp"); put(folder, "doc/stuff/y.md")
+    put(folder, "doc/stuff/deeper/.syncthing.z.md.tmp")
+    os.symlink("../../doc/stuff", folder / "bigfiles/review/link")
+    rules(folder, "!/bigfiles/review\n"); st.held("bigfiles/review/b.mp4")
+    assert run("unsync", "bigfiles/review") == 0
+    assert not (folder / "bigfiles/review/b.mp4").exists()
+    assert os.path.islink(folder / "bigfiles/review/link")
+    assert (folder / "doc/stuff/.syncthing.x.md.tmp").exists() and (folder / "doc/stuff/y.md").exists()
+    assert (folder / "doc/stuff/deeper/.syncthing.z.md.tmp").exists()
+
+
 def test_unsync_what_isnt_here(folder, st, run, capsys):
     rules(folder, "!/bigfiles/other.mov\n")
     assert run("unsync", "bigfiles/broll/a.mov") == 0

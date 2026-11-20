@@ -445,6 +445,13 @@ def unsync(args):
         except ValueError:
             print("%s isn't in bigfiles/, so there is nothing to remove." % arg, file=sys.stderr)
             return 2
+        parts = targets[-1].split("/")
+        if any(os.path.islink(os.path.join(folder, *parts[:i])) for i in range(1, len(parts) + 1)):
+            # What's past a link isn't in bigfiles/, and deleting there is a
+            # deletion Syncthing sends to everyone.
+            print("%s goes through a link, so there is nothing of bigfiles/ to remove there." % arg,
+                  file=sys.stderr)
+            return 2
     try:
         api = Syncthing()
         # The lock is held throughout: nothing may add a line for these files
