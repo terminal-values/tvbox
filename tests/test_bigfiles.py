@@ -1,5 +1,6 @@
 """box/tvbox-bigfiles: the list of big files this box has opted to sync."""
 import json
+import os
 import subprocess
 import sys
 import threading
@@ -382,3 +383,90 @@ def test_a_server_that_ignores_page_is_unreachable(st, monkeypatch):
     st.remote_need = {"bigfiles/a"}
     with pytest.raises(bf.Unreachable):
         bf.Syncthing().remote_need()
+
+
+def test_sync_a_file_adds_its_line_and_scans(folder, st, run, capsys):
+    st.tree = {"bigfiles/broll/a.mov": 1_200_000_000, "bigfiles/broll/b.mov": 900_000_000}
+    assert run("sync", "bigfiles/broll/a.mov") == 0
+    assert (folder / ".stignore-bigfiles").read_text() == "!/bigfiles/broll/a.mov\n"
+    assert st.posts == ["/rest/db/scan?folder=terminalvalues"]
+    assert capsys.readouterr().out == "Fetching 1 file, 1.2 GB. tv sync shows progress.\n"
+
+
+@pytest.mark.parametrize("arg", ["bigfiles/broll/", "bigfiles/broll"])
+def test_sync_a_directory_adds_one_line(folder, st, run, capsys, arg):
+    st.tree = {"bigfiles/broll/a.mov": 1_200_000_000, "bigfiles/broll/b.mov": 900_000_000,
+               "bigfiles/other/c.mov": 5}
+    assert run("sync", arg) == 0
+    assert (folder / ".stignore-bigfiles").read_text() == "!/bigfiles/broll\n"
+    assert capsys.readouterr().out == "Fetching 2 files, 2.1 GB. tv sync shows progress.\n"
+
+
+def test_sync_through_a_symlink(folder, st, run, capsys):
+    st.tree = {"bigfiles/doc/talks/x.mp4": 3_000_000_000}
+    (folder / "doc/talks").mkdir(parents=True)
+    os.symlink("../../bigfiles/doc/talks/x.mp4", folder / "doc/talks/x.mp4")
+    assert run("sync", "doc/talks/x.mp4") == 0
+    assert (folder / ".stignore-bigfiles").read_text() == "!/bigfiles/doc/talks/x.mp4\n"
+    assert capsys.readouterr().out == "Fetching 1 file, 3.0 GB. tv sync shows progress.\n"
+
+
+def test_sync_twice_changes_nothing(folder, st, run, capsys):
+    st.tree = {"bigfiles/a.mov": 5}
+    assert run("sync", "bigfiles/a.mov") == 0
+    capsys.readouterr()
+    (folder / "bigfiles").mkdir()
+    (folder / "bigfiles/a.mov").write_text("12345")
+    before = (folder / ".stignore-bigfiles").read_text()
+    assert run("sync", "bigfiles/a.mov") == 0
+    assert (folder / ".stignore-bigfiles").read_text() == before
+    assert len(st.posts) == 1
+    assert capsys.readouterr().out == "Already here.\n"
+
+
+def test_sync_refuses_what_isnt_a_big_file(folder, st, run, capsys):
+    (folder / "doc").mkdir()
+    (folder / "doc/notes.md").write_text("x")
+    os.symlink("notes.md", folder / "doc/alias.md")
+    for arg in ["doc/notes.md", "doc/alias.md", "bigfiles/nope.mov", "bigfiles/../doc/notes.md"]:
+        assert run("sync", arg) == 2
+        assert arg in capsys.readouterr().err
+    assert not (folder / ".stignore-bigfiles").exists()
+    assert st.posts == []
+
+
+def test_sync_refuses_an_absolute_symlink(folder, st, run):
+    st.tree = {"bigfiles/a.mov": 5}
+    os.symlink("/etc/hostname", folder / "link")
+    assert run("sync", "link") == 2 and st.posts == []
+
+
+def test_sync_checks_every_argument_before_changing_anything(folder, st, run):
+    st.tree = {"bigfiles/a.mov": 5}
+    assert run("sync", "bigfiles/a.mov", "bigfiles/nope.mov") == 2
+    assert not (folder / ".stignore-bigfiles").exists() and st.posts == []
+
+
+def test_sync_with_syncthing_down_changes_nothing(folder, st, run, capsys):
+    st.tree = {"bigfiles/a.mov": 5}
+    (folder / ".stignore-bigfiles").write_text("!/bigfiles/old.mov\n")
+    st.down()
+    assert run("sync", "bigfiles/a.mov") == 3
+    assert "isn't answering" in capsys.readouterr().err
+    assert (folder / ".stignore-bigfiles").read_text() == "!/bigfiles/old.mov\n"
+
+
+def test_sync_wait_returns_when_the_file_is_whole(folder, st, run, capsys, monkeypatch):
+    monkeypatch.setattr(bf, "POLL", 0.1)
+    st.tree = {"bigfiles/a.mov": 5}
+    (folder / "bigfiles").mkdir()
+
+    def arrive():
+        time.sleep(1)
+        (folder / "bigfiles/a.mov").write_text("12345")
+    threading.Thread(target=arrive).start()
+    start = time.time()
+    assert run("sync", "--wait", "bigfiles/a.mov") == 0
+    assert time.time() - start >= 1
+    assert capsys.readouterr().out == (
+        "Fetching 1 file, 5 B. tv sync shows progress.\nFetched.\n")

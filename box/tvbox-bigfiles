@@ -10,6 +10,8 @@ Every read-modify-write of it holds a flock on $TVBOX_STATE/bigfiles.lock.
     tvbox-bigfiles tidy     rewrite the file keeping only valid lines
     tvbox-bigfiles list [--json]
                             what TVhome has, and how much of it is here
+    tvbox-bigfiles sync [--wait] PATH...
+                            fetch a big file, or a directory of them
 """
 import fcntl
 import http.client
@@ -17,6 +19,7 @@ import json
 import os
 import re
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -26,6 +29,7 @@ FOLDER_ID = "terminalvalues"
 TIMEOUT = 10
 MAX_PAGES = 1000
 SPECIAL = "\\*?[]{}"
+POLL = 2  # seconds between looks, for sync --wait
 
 
 def escape(rel):
@@ -288,6 +292,71 @@ def list_files(as_json):
     return 0
 
 
+def resolve(folder, rel):
+    """The big file a path names: itself, or where its symlink points. Never touches the target."""
+    path = rel
+    full = os.path.join(os.fspath(folder), rel)
+    if os.path.islink(full):
+        target = os.readlink(full)
+        if os.path.isabs(target):
+            raise ValueError("absolute symlink: %s" % rel)
+        path = os.path.join(os.path.dirname(rel), target)
+    path = os.path.normpath(path)
+    if not _valid(path):
+        raise ValueError("not under bigfiles/: %s" % rel)
+    return path
+
+
+def sync(args):
+    wait = "--wait" in args
+    given = [a for a in args if a != "--wait"]
+    if not given or any(a.startswith("-") for a in given):
+        print("usage: tvbox-bigfiles sync [--wait] PATH...", file=sys.stderr)
+        return 2
+    folder, state = _where()
+    targets = []
+    for arg in given:
+        try:
+            targets.append(resolve(folder, arg.rstrip("/")))
+        except ValueError:
+            print("%s isn't in bigfiles/, so there is nothing to fetch." % arg, file=sys.stderr)
+            return 2
+    try:
+        api = Syncthing()
+        tree = api.browse()
+        for arg, rel in zip(given, targets):
+            if not (rel in tree or any(f.startswith(rel + "/") for f in tree)
+                    or os.path.lexists(os.path.join(folder, rel))):
+                print("TVhome has no big file at %s." % arg, file=sys.stderr)
+                return 2
+        named = sorted(f for f in tree if any(f == t or f.startswith(t + "/") for t in targets))
+        remote_need = api.remote_need() if named else set()
+        with Rules(folder, state) as rules:
+            changed = [rules.add(rel) for rel in targets]
+            if rules.save() or any(changed):
+                api.scan()
+            fetching = [f for f in named
+                        if state_of(folder, rules, remote_need, f, tree[f])[0] not in ("here", "sending")]
+    except Unreachable:
+        print("The box's Syncthing isn't answering yet. Try again in a minute.", file=sys.stderr)
+        return 3
+    if not fetching:
+        print("Already here.")
+        return 0
+    total = sum(tree[f] for f in fetching)
+    print("Fetching %d file%s, %s. tv sync shows progress."
+          % (len(fetching), "" if len(fetching) == 1 else "s", human(total)))
+    if wait:
+        while True:
+            with Rules(folder, state) as rules:
+                left = [f for f in fetching if state_of(folder, rules, set(), f, tree[f])[0] == "fetching"]
+            if not left:
+                break
+            time.sleep(POLL)
+        print("Fetched.")
+    return 0
+
+
 def tidy():
     with Rules(*_where()) as rules:
         rules.save()
@@ -303,7 +372,9 @@ def main(argv):
         except Unreachable:
             print("The box's Syncthing isn't answering yet. Try again in a minute.", file=sys.stderr)
             return 3
-    print("usage: tvbox-bigfiles tidy | list [--json]", file=sys.stderr)
+    if argv and argv[0] == "sync":
+        return sync(argv[1:])
+    print("usage: tvbox-bigfiles tidy | list [--json] | sync [--wait] PATH...", file=sys.stderr)
     return 2
 
 
