@@ -8,12 +8,22 @@ lists what it wants in .stignore-bigfiles, one line per path, each
 Every read-modify-write of it holds a flock on $TVBOX_STATE/bigfiles.lock.
 
     tvbox-bigfiles tidy     rewrite the file keeping only valid lines
+    tvbox-bigfiles list [--json]
+                            what TVhome has, and how much of it is here
 """
 import fcntl
+import http.client
+import json
 import os
+import re
 import sys
+import urllib.error
+import urllib.parse
+import urllib.request
 
 FILE = ".stignore-bigfiles"
+FOLDER_ID = "terminalvalues"
+TIMEOUT = 10
 SPECIAL = "\\*?[]{}"
 
 
@@ -128,6 +138,156 @@ def _where():
     return inside, state
 
 
+class Unreachable(Exception):
+    """Syncthing's API didn't answer."""
+
+
+class Syncthing:
+    """Syncthing's REST API, as the box's own Syncthing serves it."""
+
+    def __init__(self):
+        self.base = os.environ.get("TVBOX_API", "http://127.0.0.1:8384").rstrip("/")
+        self.st_dir = os.environ.get("TVBOX_ST", "/state/syncthing")
+        self.env_file = os.environ.get("TVBOX_ENV", "/state/tvhome.env")
+        self._key = None
+        # Never through a proxy: the box sets all_proxy, and this is a local call.
+        self._opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+    def _apikey(self):
+        if self._key is None:
+            try:
+                with open(os.path.join(self.st_dir, "config.xml"), encoding="utf-8") as f:
+                    m = re.search(r"<apikey>([^<]*)</apikey>", f.read())
+            except OSError as e:
+                raise Unreachable(str(e))
+            if not m:
+                raise Unreachable("no api key in config.xml")
+            self._key = m.group(1).strip()
+        return self._key
+
+    def _tvhome_id(self):
+        try:
+            with open(self.env_file, encoding="utf-8") as f:
+                for line in f:
+                    m = re.match(r"\s*(?:export\s+)?TVHOME_SYNCTHING_ID=(['\"]?)([^'\"\s]+)\1\s*$", line)
+                    if m:
+                        return m.group(2)
+        except OSError as e:
+            raise Unreachable(str(e))
+        raise Unreachable("no TVHOME_SYNCTHING_ID in " + self.env_file)
+
+    def _call(self, path, method="GET", missing=False, **query):
+        url = "%s/rest/%s?%s" % (self.base, path, urllib.parse.urlencode(query))
+        req = urllib.request.Request(url, method=method, headers={"X-API-Key": self._apikey()})
+        try:
+            with self._opener.open(req, timeout=TIMEOUT) as r:
+                body = r.read()
+            return json.loads(body) if body.strip() else {}
+        except urllib.error.HTTPError as e:
+            if missing and e.code == 404:
+                return None
+            raise Unreachable("%s: %s" % (path, e))
+        except (OSError, ValueError, http.client.HTTPException) as e:
+            raise Unreachable("%s: %s" % (path, e))
+
+    def browse(self):
+        """Every file under bigfiles/ that TVhome has told us of: path to size."""
+        out = {}
+
+        def walk(prefix, entries):
+            for e in entries:
+                path = prefix + "/" + e["name"]
+                if e.get("type") == "FILE_INFO_TYPE_FILE":
+                    out[path] = int(e.get("size", 0))
+                else:
+                    walk(path, e.get("children") or [])
+        walk("bigfiles", self._call("db/browse", folder=FOLDER_ID, prefix="bigfiles") or [])
+        return out
+
+    def file(self, rel):
+        return self._call("db/file", missing=True, folder=FOLDER_ID, file=rel)
+
+    def _paged(self, path, key, **query):
+        page, got = 1, []
+        while True:
+            answer = self._call(path, folder=FOLDER_ID, page=page, perpage=1000, **query)
+            items = key(answer)
+            got += items
+            if len(items) < 1000:
+                return got
+            page += 1
+
+    def need(self):
+        def items(a):
+            return [x for k in ("progress", "queued", "rest") for x in a.get(k) or []]
+        # Each page holds up to 1000 entries across the three lists.
+        return [(x["name"], int(x.get("size", 0))) for x in
+                self._paged("db/need", items)]
+
+    def remote_need(self):
+        got = self._paged("db/remoteneed", lambda a: a.get("files") or [], device=self._tvhome_id())
+        return {x["name"] for x in got}
+
+    def my_short_id(self):
+        return self._call("system/status")["myID"][:7]
+
+    def scan(self):
+        self._call("db/scan", method="POST", folder=FOLDER_ID)
+
+
+def state_of(folder, rules, remote_need, rel, size):
+    """(state, percent) of one file in the folder: here, sending, fetching or absent."""
+    path = os.path.join(os.fspath(folder), rel)
+    try:
+        if os.path.getsize(path) == size and os.path.isfile(path):
+            return ("sending" if rel in remote_need else "here"), 100
+    except OSError:
+        pass
+    if rules.covers(rel):
+        head, name = os.path.split(path)
+        try:
+            done = os.path.getsize(os.path.join(head, ".syncthing.%s.tmp" % name))
+        except OSError:
+            done = 0
+        return "fetching", (min(done * 100 // size, 100) if size else 0)
+    return "absent", 0
+
+
+def human(size):
+    for unit, step in (("GB", 10 ** 9), ("MB", 10 ** 6), ("KB", 10 ** 3)):
+        if size >= step:
+            return ("%.1f GB" % (size / step)) if unit == "GB" else "%d %s" % (size // step, unit)
+    return "%d B" % size
+
+
+def list_files(as_json):
+    folder, state = _where()
+    api = Syncthing()
+    tree = api.browse()
+    remote_need = api.remote_need() if tree else set()
+    with Rules(folder, state) as rules:
+        files = []
+        for rel in sorted(tree):
+            st, pct = state_of(folder, rules, remote_need, rel, tree[rel])
+            files.append({"path": rel, "size": tree[rel], "state": st, "percent": pct})
+        followed = sorted(p for p in rules.paths if any(rel.startswith(p + "/") for rel in tree))
+    if as_json:
+        print(json.dumps({"files": files, "followed": followed}))
+        return 0
+    if not files:
+        print("TVhome has no big files yet.")
+        return 0
+    last = {"here": "yes", "sending": "sending", "absent": "-"}
+    rows = [("  " + f["path"][len("bigfiles/"):], human(f["size"]),
+             "%d%%" % f["percent"] if f["state"] == "fetching" else last[f["state"]]) for f in files]
+    rows.insert(0, ("bigfiles/", "size", "here"))
+    w0 = max(len(r[0]) for r in rows) + 3
+    w1 = max(len(r[1]) for r in rows) + 3
+    for a, b, c in rows:
+        print(a.ljust(w0) + b.ljust(w1) + c)
+    return 0
+
+
 def tidy():
     with Rules(*_where()) as rules:
         rules.save()
@@ -137,7 +297,13 @@ def tidy():
 def main(argv):
     if argv and argv[0] == "tidy" and len(argv) == 1:
         return tidy()
-    print("usage: tvbox-bigfiles tidy", file=sys.stderr)
+    if argv and argv[0] == "list" and argv[1:] in ([], ["--json"]):
+        try:
+            return list_files(argv[1:] == ["--json"])
+        except Unreachable:
+            print("The box's Syncthing isn't answering yet. Try again in a minute.", file=sys.stderr)
+            return 3
+    print("usage: tvbox-bigfiles tidy | list [--json]", file=sys.stderr)
     return 2
 
 
