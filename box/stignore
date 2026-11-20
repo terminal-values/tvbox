@@ -20,6 +20,7 @@ __pycache__
 (?i).mcp.json
 (?i).envrc
 (?i).vscode
+#include .stignore-bigfiles
 !/doc
 !/www
 !/ledger

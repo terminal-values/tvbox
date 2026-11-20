@@ -21,3 +21,10 @@ def test_only_tvs_data_dirs_are_let_in():
     assert [line for line in LINES if line.startswith("!")] == \
         ["!/doc", "!/www", "!/ledger", "!/entity", "!/site", "!/users"]
     assert LINES[-1] == "*"
+
+
+def test_big_files_come_in_through_an_included_list_after_the_agent_files():
+    n = LINES.index("#include .stignore-bigfiles")
+    first_include = next(i for i, line in enumerate(LINES) if line.startswith("!"))
+    last_agent = max(i for i, line in enumerate(LINES) if line.startswith("(?i)"))
+    assert last_agent < n < first_include

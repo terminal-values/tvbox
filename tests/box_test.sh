@@ -76,6 +76,25 @@ if cmp -s "$FOLDER/.stignore" box/stignore; then
 else
     fail "the folder's .stignore isn't box/stignore"
 fi
+if [ -f "$FOLDER/.stignore-bigfiles" ] && [ ! -s "$FOLDER/.stignore-bigfiles" ]; then
+    ok "the folder has an empty .stignore-bigfiles"
+else
+    fail "the folder's .stignore-bigfiles is missing or not empty"
+fi
+key=$(inbox sed -n 's:.*<apikey>\(.*\)</apikey>.*:\1:p' /state/syncthing/config.xml)
+# The include is read at the next scan; give it a moment.
+i=0; err=x
+while [ $i -lt 30 ]; do
+    err=$(inbox curl -s --noproxy '*' -H "X-API-Key: $key" \
+        "http://127.0.0.1:8384/rest/db/status?folder=terminalvalues" | jq -r '.error' 2>/dev/null)
+    [ -z "$err" ] && break
+    i=$((i + 1)); sleep 1
+done
+if [ -z "$err" ]; then
+    ok "Syncthing reads the folder's ignore rules, include and all"
+else
+    fail "Syncthing's folder error: $err"
+fi
 if inbox grep -q 'ProxyCommand tailscale nc %h %p' /state/home/.ssh/config 2>/dev/null &&
    inbox grep -q 'User tvtest' /state/home/.ssh/config &&
    inbox grep -q 'LogLevel ERROR' /state/home/.ssh/config; then
@@ -109,7 +128,12 @@ fi
 for f in $(inbox sh -c 'ls /usr/local/bin/tvbox-*'); do
     # With the shell its first line names (tvbox-catch-up is bash).
     sh_=$(inbox head -1 "$f" | sed 's/^#! *//; s/ .*//')
-    if inbox "$sh_" -n "$f" 2>/dev/null; then ok "$f parses"; else fail "$f doesn't parse: $(inbox "$sh_" -n "$f" 2>&1)"; fi
+    # (tvbox-bigfiles is Python: ast.parse, which writes no .pyc.)
+    case $sh_ in
+        *python*) check() { inbox "$sh_" -c 'import ast, sys; ast.parse(open(sys.argv[1]).read())' "$f"; } ;;
+        *) check() { inbox "$sh_" -n "$f"; } ;;
+    esac
+    if check 2>/dev/null; then ok "$f parses"; else fail "$f doesn't parse: $(check 2>&1)"; fi
 done
 # ssh reads its config from the passwd entry's home, not $HOME, so the
 # member's entry must say /state/home: for a uid from their computer (a

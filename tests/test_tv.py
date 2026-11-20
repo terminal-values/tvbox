@@ -523,6 +523,17 @@ def test_join_takes_back_a_folder_only_syncthing_has_touched(box):
     assert r.returncode == 0, r.stdout + r.stderr
 
 
+def test_join_also_takes_back_a_folder_with_the_big_files_list(box):
+    box.runtimes("docker")
+    folder = box.home / "terminalvalues"
+    (folder / ".stfolder").mkdir(parents=True)
+    (folder / ".stignore").write_text("x\n")
+    (folder / ".stignore-bigfiles").write_text("")
+    r = box.tv("join", input=INVITE)
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "already has files in it" not in r.stdout + r.stderr
+
+
 def test_pages_opens_a_page_by_its_path(box):
     # Once www/ has a front page, a member's own page isn't in a listing.
     box.runtimes("docker")

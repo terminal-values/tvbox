@@ -322,7 +322,7 @@ cmd_join() {
     [ -n "$folder" ] || default_folder
     # A folder holding only Syncthing's markers is one an earlier join made,
     # and the one in the config is TV's whatever it holds.
-    if [ -d "$folder" ] && [ -n "$(ls -A "$folder" | grep -vxE '\.stfolder|\.stignore|\.DS_Store')" ] &&
+    if [ -d "$folder" ] && [ -n "$(ls -A "$folder" | grep -vxE '\.stfolder|\.stignore|\.stignore-bigfiles|\.DS_Store')" ] &&
        [ ! -e "$folder/.git" ] && [ "$folder" != "$FOLDER" ] &&
        [ "$adopt" = no ]; then
         die 2 "$folder already has files in it, and isn't a TVhome Folder. Pick another
