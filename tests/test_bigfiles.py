@@ -179,6 +179,7 @@ class FakeSyncthing:
         self.page_size = None   # if set, pages hold this many entries whatever perpage says
         self.stuck = False      # if set, every page is the first page
         self.posts = []         # path and query of each POST
+        self.requests = []      # (method, path and query) of every request, in order
         self.scans = 0          # scans posted so far
         self.ignored_after = {}  # path -> self.scans when set: local.ignored turns true after a later scan
         self.server = None
@@ -223,7 +224,10 @@ class FakeSyncthing:
         if path.startswith("/rest/db/") and folder != "terminalvalues":
             return 404, {}
         if method == "POST" and path == "/rest/db/scan":
-            self.scans += 1
+            # A scan of named files (sub) leaves every file's ignored state as it
+            # was here: unsync asks for one before it changes any line.
+            if "sub" not in query:
+                self.scans += 1
             return 200, {}
         if method != "GET":
             return 405, {}
@@ -268,6 +272,7 @@ def st(tmp_path, monkeypatch):
             if self.headers.get("X-API-Key") != APIKEY:
                 code, body = 403, {}
             else:
+                fake.requests.append((method, self.path))
                 code, body = fake.answer(method, url.path, parse_qs(url.query))
                 if method == "POST":
                     fake.posts.append(self.path)
@@ -364,7 +369,9 @@ def test_the_client_answers_what_the_api_answers(st):
     assert c.remote_need() == {"bigfiles/r"}
     assert c.my_short_id() == st.my_id[:7]
     c.scan()
-    assert st.posts == ["/rest/db/scan?folder=terminalvalues"]
+    c.scan(["bigfiles/a b.mov", "bigfiles/c"])
+    assert st.posts == ["/rest/db/scan?folder=terminalvalues",
+                        "/rest/db/scan?folder=terminalvalues&sub=bigfiles%2Fa+b.mov&sub=bigfiles%2Fc"]
 
 
 def test_the_client_ignores_proxy_settings(st, monkeypatch):
@@ -502,12 +509,17 @@ def rules(folder, text):
     (folder / ".stignore-bigfiles").write_text(text)
 
 
+def folder_scans(st):
+    """The scans of the whole folder posted, leaving out scans of named files."""
+    return [p for p in st.posts if "sub=" not in p]
+
+
 def scanned(st, within=10):
-    """Whether a scan is posted within so many seconds."""
+    """Whether a scan of the whole folder is posted within so many seconds."""
     end = time.monotonic() + within
-    while not st.posts and time.monotonic() < end:
+    while not folder_scans(st) and time.monotonic() < end:
         time.sleep(0.05)
-    return bool(st.posts)
+    return bool(folder_scans(st))
 
 
 def test_unsync_removes_the_line_then_the_file(folder, st, run, capsys):
@@ -516,8 +528,32 @@ def test_unsync_removes_the_line_then_the_file(folder, st, run, capsys):
     assert not (folder / "bigfiles/broll").exists()
     assert (folder / "bigfiles").is_dir()
     assert (folder / ".stignore-bigfiles").read_text() == ""
-    assert st.posts == ["/rest/db/scan?folder=terminalvalues"]
+    assert st.posts == ["/rest/db/scan?folder=terminalvalues&sub=bigfiles%2Fbroll%2Fa.mov",
+                        "/rest/db/scan?folder=terminalvalues"]
     assert "TVhome still has it" in capsys.readouterr().out
+
+
+def test_unsync_scans_each_file_before_asking_about_it(folder, st, run):
+    put(folder, "bigfiles/review/b.mp4"); put(folder, "bigfiles/review/c.mp4")
+    rules(folder, "!/bigfiles/review\n")
+    st.held("bigfiles/review/b.mp4"); st.held("bigfiles/review/c.mp4")
+    assert run("unsync", "bigfiles/review") == 0
+    method, first = st.requests[0]
+    assert method == "POST" and urlsplit(first).path == "/rest/db/scan"
+    assert parse_qs(urlsplit(first).query)["sub"] == ["bigfiles/review/b.mp4", "bigfiles/review/c.mp4"]
+    assert any(urlsplit(p).path == "/rest/db/file" for _, p in st.requests[1:])
+
+
+def test_unsync_refuses_a_file_syncthing_is_ignoring_and_lists_it_again(folder, st, run, capsys):
+    put(folder, "bigfiles/a.mov"); rules(folder, "!/bigfiles/other.mov\n"); st.held("bigfiles/a.mov")
+    st.files["bigfiles/a.mov"]["local"]["ignored"] = True
+    assert run("unsync", "bigfiles/a.mov") == 1
+    assert (folder / "bigfiles/a.mov").exists()
+    assert (folder / ".stignore-bigfiles").read_text() == "!/bigfiles/other.mov\n!/bigfiles/a.mov\n"
+    assert folder_scans(st) == ["/rest/db/scan?folder=terminalvalues"]
+    assert capsys.readouterr().err == (
+        "bigfiles/a.mov isn't being synced right now, so TVhome may not have what's on this computer."
+        " It will be shortly: try again in a minute.\n")
 
 
 @pytest.mark.parametrize("why", [dict(tvhome=False), dict(same=False)])
@@ -526,7 +562,7 @@ def test_unsync_refuses_until_tvhome_has_it(folder, st, run, capsys, why):
     st.held("bigfiles/broll/a.mov", **why)
     assert run("unsync", "bigfiles/broll/a.mov") == 1
     assert (folder / "bigfiles/broll/a.mov").exists()
-    assert (folder / ".stignore-bigfiles").read_text() == "!/bigfiles/broll/a.mov\n" and st.posts == []
+    assert (folder / ".stignore-bigfiles").read_text() == "!/bigfiles/broll/a.mov\n" and folder_scans(st) == []
     assert capsys.readouterr().err == (
         "TVhome doesn't have all of bigfiles/broll/a.mov yet (it's still uploading,"
         " or this computer is offline). Nothing was removed.\n")
@@ -542,7 +578,7 @@ def test_unsync_refuses_what_syncthing_cant_vouch_for(folder, st, run, answer):
     if answer is not None:
         st.files["bigfiles/a.mov"] = answer
     assert run("unsync", "bigfiles/a.mov") == 1
-    assert (folder / "bigfiles/a.mov").exists() and st.posts == []
+    assert (folder / "bigfiles/a.mov").exists() and folder_scans(st) == []
     assert (folder / ".stignore-bigfiles").read_text() == "!/bigfiles/a.mov\n"
 
 
@@ -554,7 +590,7 @@ def test_unsync_checks_every_file_before_changing_anything(folder, st, run):
     assert run("unsync", "bigfiles/a.mov", "bigfiles/review") == 1
     assert all((folder / f).exists() for f in ["bigfiles/a.mov", "bigfiles/review/b.mp4", "bigfiles/review/c.mp4"])
     assert (folder / ".stignore-bigfiles").read_text() == "!/bigfiles/a.mov\n!/bigfiles/review\n"
-    assert st.posts == []
+    assert folder_scans(st) == []
 
 
 def test_unsync_deletes_nothing_until_syncthing_ignores_it(folder, st, run, capsys, monkeypatch):
@@ -562,6 +598,8 @@ def test_unsync_deletes_nothing_until_syncthing_ignores_it(folder, st, run, caps
     put(folder, "bigfiles/broll/a.mov"); rules(folder, "!/bigfiles/broll/a.mov\n")
     st.held("bigfiles/broll/a.mov", ignored_after_scan=False)
     assert run("unsync", "bigfiles/broll/a.mov") == 1 and (folder / "bigfiles/broll/a.mov").exists()
+    assert (folder / ".stignore-bigfiles").read_text() == "!/bigfiles/broll/a.mov\n"
+    assert folder_scans(st) == ["/rest/db/scan?folder=terminalvalues"] * 2
     assert capsys.readouterr().err == (
         "Syncthing hasn't let go of bigfiles/broll/a.mov, so it wasn't removed. Try again in a minute.\n")
 
@@ -606,7 +644,7 @@ def test_unsync_refuses_to_unfollow_a_directory_holding_a_name_it_cant_list(fold
     rules(folder, "!/bigfiles/review\n"); st.held("bigfiles/review/b.mp4")
     assert run("unsync", "bigfiles/review/b.mp4") == 1
     assert "bigfiles/review has to stay followed" in capsys.readouterr().err
-    assert (folder / "bigfiles/review/b.mp4").exists() and st.posts == []
+    assert (folder / "bigfiles/review/b.mp4").exists() and folder_scans(st) == []
     assert (folder / ".stignore-bigfiles").read_text() == "!/bigfiles/review\n"
 
 
@@ -627,17 +665,21 @@ def test_unsync_refuses_to_unfollow_a_directory_whose_tvhome_names_it_cant_list(
     rules(folder, "!/bigfiles/review\n"); st.held("bigfiles/review/b.mp4")
     assert run("unsync", "bigfiles/review/b.mp4") == 1
     assert "bigfiles/review has to stay followed" in capsys.readouterr().err
-    assert (folder / "bigfiles/review/b.mp4").exists() and st.posts == []
+    assert (folder / "bigfiles/review/b.mp4").exists() and folder_scans(st) == []
     assert (folder / ".stignore-bigfiles").read_text() == "!/bigfiles/review\n"
 
 
 def edit_after_the_scan(monkeypatch, edit):
-    """Run edit() just after unsync's scan: after the check, before the delete."""
+    """Run edit() once, just after unsync's first scan of the whole folder:
+    after the check, before the delete."""
     scan = bf.Syncthing.scan
+    done = []
 
-    def scan_then_edit(self):
-        scan(self)
-        edit()
+    def scan_then_edit(self, subs=None, **kw):
+        scan(self, subs, **kw)
+        if not subs and not done:
+            done.append(True)
+            edit()
     monkeypatch.setattr(bf.Syncthing, "scan", scan_then_edit)
 
 
@@ -646,7 +688,22 @@ def test_unsync_keeps_a_file_that_grew_while_it_was_being_removed(folder, st, ru
     edit_after_the_scan(monkeypatch, lambda: put(folder, "bigfiles/a.mov", "1234567"))
     assert run("unsync", "bigfiles/a.mov") == 1
     assert (folder / "bigfiles/a.mov").read_text() == "1234567"
+    assert (folder / ".stignore-bigfiles").read_text() == "!/bigfiles/a.mov\n"
     assert capsys.readouterr().err == "bigfiles/a.mov changed while it was being removed, so it was kept.\n"
+
+
+def test_unsync_twice_after_an_edit_never_deletes_the_edit(folder, st, run, capsys, monkeypatch):
+    put(folder, "bigfiles/a.mov"); rules(folder, "!/bigfiles/a.mov\n"); st.held("bigfiles/a.mov")
+    edit_after_the_scan(monkeypatch, lambda: put(folder, "bigfiles/a.mov", "edited"))
+    assert run("unsync", "bigfiles/a.mov") == 1
+    assert "changed while it was being removed" in capsys.readouterr().err
+    # Syncthing still reports the file ignored, at the version TVhome has: it
+    # doesn't hash an ignored file, so its record says nothing about the edit.
+    st.files["bigfiles/a.mov"]["local"]["ignored"] = True
+    assert run("unsync", "bigfiles/a.mov") == 1
+    assert (folder / "bigfiles/a.mov").read_text() == "edited"
+    assert (folder / ".stignore-bigfiles").read_text() == "!/bigfiles/a.mov\n"
+    assert "isn't being synced right now" in capsys.readouterr().err
 
 
 def test_unsync_keeps_a_file_rewritten_to_the_same_size(folder, st, run, capsys, monkeypatch):
@@ -660,6 +717,7 @@ def test_unsync_keeps_a_file_rewritten_to_the_same_size(folder, st, run, capsys,
     edit_after_the_scan(monkeypatch, rewrite)
     assert run("unsync", "bigfiles/a.mov") == 1
     assert path.read_text() == "54321"
+    assert (folder / ".stignore-bigfiles").read_text() == "!/bigfiles/a.mov\n"
     assert "changed while it was being removed" in capsys.readouterr().err
 
 
@@ -670,7 +728,7 @@ def test_unsync_of_a_directory_keeps_only_the_file_that_changed(folder, st, run,
     assert run("unsync", "bigfiles/review") == 1
     assert not (folder / "bigfiles/review/b.mp4").exists()
     assert (folder / "bigfiles/review/c.mp4").read_text() == "edited"
-    assert (folder / ".stignore-bigfiles").read_text() == ""
+    assert (folder / ".stignore-bigfiles").read_text() == "!/bigfiles/review/c.mp4\n"
     err = capsys.readouterr().err
     assert err == "bigfiles/review/c.mp4 changed while it was being removed, so it was kept.\n"
 

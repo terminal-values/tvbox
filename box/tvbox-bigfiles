@@ -184,11 +184,11 @@ class Syncthing:
             raise Unreachable(str(e))
         raise Unreachable("no TVHOME_SYNCTHING_ID in " + self.env_file)
 
-    def _call(self, path, method="GET", missing=False, **query):
-        url = "%s/rest/%s?%s" % (self.base, path, urllib.parse.urlencode(query))
+    def _call(self, path, method="GET", missing=False, timeout=TIMEOUT, **query):
+        url = "%s/rest/%s?%s" % (self.base, path, urllib.parse.urlencode(query, doseq=True))
         req = urllib.request.Request(url, method=method, headers={"X-API-Key": self._apikey()})
         try:
-            with self._opener.open(req, timeout=TIMEOUT) as r:
+            with self._opener.open(req, timeout=timeout) as r:
                 body = r.read()
             return json.loads(body) if body.strip() else {}
         except urllib.error.HTTPError as e:
@@ -238,8 +238,13 @@ class Syncthing:
     def my_short_id(self):
         return self._call("system/status")["myID"][:7]
 
-    def scan(self):
-        self._call("db/scan", method="POST", folder=FOLDER_ID)
+    def scan(self, subs=None, timeout=TIMEOUT):
+        """Rescan the folder, or only the files named in subs. Syncthing answers a
+        scan of named files when it is done, which for a big file takes a while."""
+        if subs:
+            self._call("db/scan", method="POST", timeout=timeout, folder=FOLDER_ID, sub=list(subs))
+        else:
+            self._call("db/scan", method="POST", folder=FOLDER_ID)
 
 
 def state_of(folder, rules, remote_need, rel, size):
@@ -463,6 +468,13 @@ def unsync(args):
         return 3
 
 
+def _relist(rules, rel):
+    try:
+        rules.add(rel)
+    except ValueError:
+        pass  # a name no line can hold: Syncthing has never synced it
+
+
 def _seen(path):
     """What would show an edit: size and modification time, or None if it's gone."""
     try:
@@ -477,13 +489,28 @@ def _unsync(folder, rules, api, args, targets):
 
     # 1. TVhome must have every file, at this box's version, before anything changes.
     # What each file looked like is noted first, so an edit from here on keeps it.
-    seen = {}
-    if any(files.values()):
+    # Syncthing then rescans the files, so its record shows any edit not yet sent.
+    every = list(dict.fromkeys(f for t in targets for f in files[t]))
+    seen = {f: _seen(os.path.join(folder, f)) for f in every}
+    if every:
         tvhome_id = api._tvhome_id()
+        api.scan(every, timeout=max(TIMEOUT, _wait()))
+        answers = {f: api.file(f) for f in every}
+        # Syncthing doesn't hash an ignored file, so its record says nothing of
+        # what's on disk. Listing it again lets Syncthing find out.
+        loose = [f for f in every if _let_go(answers[f])]
+        if loose:
+            for f in loose:
+                _relist(rules, f)
+            rules.save()
+            api.scan()
+            for f in loose:
+                print("%s isn't being synced right now, so TVhome may not have what's on this computer."
+                      " It will be shortly: try again in a minute." % f, file=sys.stderr)
+            return 1
         for arg, t in zip(args, targets):
             for f in files[t]:
-                seen[f] = _seen(os.path.join(folder, f))
-                if not tvhome_has(api.file(f), tvhome_id):
+                if not tvhome_has(answers[f], tvhome_id):
                     print("TVhome doesn't have all of %s yet (it's still uploading, or this computer"
                           " is offline). Nothing was removed." % arg, file=sys.stderr)
                     return 1
@@ -563,6 +590,14 @@ def _unsync(folder, rules, api, args, targets):
     for d in sorted(dirs, key=lambda d: d.count("/"), reverse=True):
         while d.startswith("bigfiles/") and _prune(folder, rules, d):
             d = os.path.dirname(d)
+
+    # A file kept goes on syncing, so the next try starts from a true record.
+    kept = [f for f in pending if f not in removed]
+    if kept:
+        for f in kept:
+            _relist(rules, f)
+        rules.save()
+        api.scan()
 
     if removed:
         print("Removed your copy. TVhome still has it.")
