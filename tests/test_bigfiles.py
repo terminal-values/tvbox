@@ -72,7 +72,8 @@ def test_inner_spaces_stay_allowed():
 
 
 UNREADABLE = ["bigfiles/a\rb.mov", "bigfiles/a\u2028b", "bigfiles/a\u2029b", "bigfiles/a\x0cb",
-              "bigfiles/\x85x", "bigfiles/a\x7fb", "bigfiles/a\tb", "bigfiles/a ", "bigfiles/a/b "]
+              "bigfiles/\x85x", "bigfiles/a\x7fb", "bigfiles/a\tb", "bigfiles/a ", "bigfiles/a/b ",
+              "bigfiles/a\udcffb", "bigfiles/\ud800", "bigfiles/x/\udfff.mov"]  # surrogates: a name not in UTF-8
 
 
 @pytest.mark.parametrize("bad", UNREADABLE)
@@ -1171,3 +1172,52 @@ def test_sweep_keeps_a_file_that_changes_while_it_is_being_moved(folder, st, run
     assert target.read_text() == "12345" * 400
     assert not list((folder / "doc").glob(".syncthing.*"))
     assert "changed while it was being moved" in capsys.readouterr().err
+
+
+def put_bytes_name(directory, name, size):
+    """A file whose name is the bytes name, which needn't be UTF-8. Skips the
+    test where the filesystem refuses such a name, as macOS's does."""
+    directory.mkdir(parents=True, exist_ok=True)
+    path = os.path.join(os.fsencode(directory), name)
+    try:
+        fd = os.open(path, os.O_CREAT | os.O_WRONLY, 0o644)
+    except OSError as e:
+        pytest.skip("this filesystem refuses a name that isn't UTF-8: %s" % e)
+    os.write(fd, b"x" * size)
+    os.close(fd)
+    return path
+
+
+def test_sweep_skips_a_name_that_isnt_utf8_and_saves_the_rest(folder, st, run):
+    f = put(folder, "doc/a.mp4", size=2000); old(f)
+    bad = put_bytes_name(folder / "doc", b"b\xff.mp4", 2000)
+    os.utime(bad, (time.time() - 120, time.time() - 120))
+    assert run("pass") == 0
+    assert os.readlink(f) == "../bigfiles/doc/a.mp4"
+    assert (folder / ".stignore-bigfiles").read_text() == "!/bigfiles/doc/a.mp4\n"
+    assert os.path.isfile(bad) and not os.path.islink(bad)
+
+
+def test_pass_gives_no_line_to_a_name_that_isnt_utf8(folder, st, run):
+    put(folder, "bigfiles/ok.mov")
+    put_bytes_name(folder / "bigfiles", b"b\xff.mov", 5)
+    assert run("pass") == 0
+    assert (folder / ".stignore-bigfiles").read_text() == "!/bigfiles/ok.mov\n"
+
+
+def test_sweep_goes_on_past_any_failure_of_one_file(folder, st, run, monkeypatch, capsys):
+    a = put(folder, "doc/a.mp4", size=2000); old(a)
+    b = put(folder, "doc/b.mp4", size=2000); old(b)
+    move_out = bf._move_out
+
+    def fails_for_a(folder, rules, rel, target, st):
+        if rel == "doc/a.mp4":
+            raise RuntimeError("something nobody foresaw")
+        return move_out(folder, rules, rel, target, st)
+    monkeypatch.setattr(bf, "_move_out", fails_for_a)
+    assert run("pass") == 0
+    assert a.is_file() and not a.is_symlink()
+    assert os.readlink(b) == "../bigfiles/doc/b.mp4"
+    assert (folder / ".stignore-bigfiles").read_text() == "!/bigfiles/doc/b.mp4\n"
+    err = capsys.readouterr().err
+    assert len(err.splitlines()) == 1 and "doc/a.mp4" in err and "something nobody foresaw" in err

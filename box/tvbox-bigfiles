@@ -49,9 +49,11 @@ def _valid(rel):
     parts = rel.split("/")
     # Syncthing reads the file by lines and trims each one, so a path with a
     # control character, or trailing whitespace, would not come back unchanged.
+    # A surrogate is how Python holds a name that isn't UTF-8, which the file
+    # can't hold at all.
     return (parts[0] == "bigfiles" and len(parts) > 1
             and all(p not in ("", ".", "..") for p in parts)
-            and not any(c < " " or c in "\x7f\x85\u2028\u2029" for c in rel)
+            and not any(c < " " or c in "\x7f\x85\u2028\u2029" or "\ud800" <= c <= "\udfff" for c in rel)
             and rel == rel.rstrip())
 
 
@@ -781,16 +783,17 @@ def sweep(rules, st):
                 me = st.my_short_id()
             if not _made_here(st.file(rel), me):
                 continue
-        except Unreachable:
-            break  # nothing more can be checked; what moved is saved by the pass
-        try:
             if not _move_out(folder, rules, rel, target, info):
                 stuck.append(rel)
                 continue
             moved.append((rel, target))
             with open(os.path.join(state, "bigfiles-swept.log"), "a", encoding="utf-8") as f:
                 f.write(json.dumps({"at": int(time.time()), "from": rel, "to": target}) + "\n")
-        except OSError as e:
+        except Unreachable:
+            break  # nothing more can be checked; what moved is saved by the pass
+        except Exception as e:
+            # One file's trouble, whatever it is, mustn't keep the lines of the
+            # files already moved from being saved.
             print("Couldn't move %s to bigfiles/: %s" % (rel, e), file=sys.stderr)
     try:
         tmp = os.path.join(state, "bigfiles-stuck.json.tmp")
