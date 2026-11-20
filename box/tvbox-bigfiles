@@ -14,6 +14,8 @@ Every read-modify-write of it holds a flock on $TVBOX_STATE/bigfiles.lock.
                             fetch a big file, or a directory of them
     tvbox-bigfiles unsync PATH...
                             remove this computer's copy, once TVhome has it
+    tvbox-bigfiles pass     give a line to each file under bigfiles/ that has none
+    tvbox-bigfiles watch    a pass every minute, for as long as the box runs
 """
 import fcntl
 import functools
@@ -24,6 +26,7 @@ import re
 import stat
 import sys
 import time
+import traceback
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -659,6 +662,48 @@ def _unsync(folder, rules, api, args, targets):
     return 1 if stuck or changed else 0
 
 
+INTERVAL = 60  # seconds between passes, for watch
+SYNCTHING_OWN = {".stfolder", ".stversions"}
+
+
+def one_pass():
+    """Give a line to every file a member has put under bigfiles/ that no line
+    covers, so that what's on disk is shared. The number of lines added."""
+    folder, state = _where()
+    api = Syncthing()
+    try:
+        api.my_short_id()
+    except Unreachable:
+        return 0  # at box start, before Syncthing is up: change nothing
+    added = 0
+    with Rules(folder, state) as rules:
+        for rel in files_on_disk(folder, "bigfiles"):
+            if SYNCTHING_OWN & set(rel.split("/")[:-1]):
+                continue
+            try:
+                if rules.add(rel):
+                    added += 1
+            except ValueError:
+                pass  # a name no line can hold
+        # Task 7: the sweep runs here, sweep(rules, api), under the same lock.
+        if rules.save():
+            api.scan()
+    return added
+
+
+def watch(passes=None):
+    """A pass every INTERVAL seconds: forever, or so many passes."""
+    done = 0
+    while passes is None or done < passes:
+        if done:
+            time.sleep(INTERVAL)
+        try:
+            one_pass()
+        except Exception:
+            traceback.print_exc()
+        done += 1
+
+
 def tidy():
     with Rules(*_where()) as rules:
         rules.save()
@@ -678,8 +723,18 @@ def main(argv):
         return sync(argv[1:])
     if argv and argv[0] == "unsync":
         return unsync(argv[1:])
-    print("usage: tvbox-bigfiles tidy | list [--json] | sync [--wait] PATH... | unsync PATH...",
-          file=sys.stderr)
+    if argv == ["pass"]:
+        try:
+            one_pass()
+        except Unreachable:
+            print("The box's Syncthing isn't answering yet. Try again in a minute.", file=sys.stderr)
+            return 3
+        return 0
+    if argv == ["watch"]:
+        watch()
+        return 0
+    print("usage: tvbox-bigfiles tidy | list [--json] | sync [--wait] PATH... | unsync PATH..."
+          " | pass | watch", file=sys.stderr)
     return 2
 
 

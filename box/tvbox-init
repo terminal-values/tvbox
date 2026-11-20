@@ -54,5 +54,6 @@ all_proxy=socks5://127.0.0.1:1055 keep syncthing serve --home="$ST" --no-browser
 as_member tvbox-configure &
 
 keep tvbox-pages
+keep tvbox-bigfiles watch
 
 wait

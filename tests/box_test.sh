@@ -107,20 +107,38 @@ if [ "$err" = "" ]; then
 else
     fail "Syncthing's folder error: $err"
 fi
+if inbox pgrep -f 'tvbox-bigfiles watch' >/dev/null; then
+    ok "the box keeps tvbox-bigfiles watch running"
+else
+    fail "tvbox-bigfiles watch isn't running in the box"
+fi
 # The same check must be able to fail: without the included file Syncthing
-# stops the folder; tidy puts the file back.
+# stops the folder; tidy puts the file back. (The watcher is paused meanwhile,
+# since its pass would put the file back too.)
+inbox pkill -STOP -f 'tvbox-bigfiles watch'
 \rm -f "$FOLDER/.stignore-bigfiles"
 err=$(folder_error)
 case $err in
     ""|NOANSWER) fail "with .stignore-bigfiles missing, the folder's error is '$err', want one naming the include" ;;
     *) ok "without .stignore-bigfiles Syncthing stops the folder ($err)" ;;
 esac
+inbox pkill -CONT -f 'tvbox-bigfiles watch'
 inbox tvbox-bigfiles tidy >/dev/null 2>&1
 err=$(folder_error)
 if [ "$err" = "" ] && [ -f "$FOLDER/.stignore-bigfiles" ]; then
     ok "tvbox-bigfiles tidy puts the file back and the folder recovers"
 else
     fail "after tidy the folder's error is '$err'"
+fi
+# A pass gives a line to a file a member puts in bigfiles/, and none to the
+# Finder's .DS_Store beside it, which the box's rules never sync.
+mkdir -p "$FOLDER/bigfiles/smoke"
+echo x > "$FOLDER/bigfiles/smoke/a.mov"; echo x > "$FOLDER/bigfiles/smoke/.DS_Store"
+inbox tvbox-bigfiles pass >/dev/null 2>&1
+if [ "$(cat "$FOLDER/.stignore-bigfiles")" = '!/bigfiles/smoke/a.mov' ]; then
+    ok "tvbox-bigfiles pass lists what a member puts in bigfiles/"
+else
+    fail "after a pass .stignore-bigfiles holds: $(cat "$FOLDER/.stignore-bigfiles")"
 fi
 if inbox grep -q 'ProxyCommand tailscale nc %h %p' /state/home/.ssh/config 2>/dev/null &&
    inbox grep -q 'User tvtest' /state/home/.ssh/config &&

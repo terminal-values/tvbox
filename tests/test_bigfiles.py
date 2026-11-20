@@ -858,6 +858,79 @@ def test_never_syncs_nothing_without_the_rules(tmp_path, monkeypatch):
         assert not bf.never_syncs("bigfiles/a/.DS_Store")
 
 
+def test_pass_adds_lines_for_files_no_line_covers(folder, st, run):
+    put(folder, "bigfiles/review/cut.mp4"); put(folder, "bigfiles/broll/a.mov"); put(folder, "bigfiles/broll/b.mov")
+    put(folder, "bigfiles/broll/.syncthing.c.mov.tmp"); put(folder, "bigfiles/review/cut.sync-conflict-20261119-145210-7IAZPGC.mp4")
+    rules(folder, "!/bigfiles/broll\n")
+    assert run("pass") == 0
+    assert (folder / ".stignore-bigfiles").read_text().splitlines() == [
+        "!/bigfiles/broll", "!/bigfiles/review/cut.mp4",
+        "!/bigfiles/review/cut.sync-conflict-20261119-145210-7IAZPGC.mp4"]
+    assert st.posts == ["/rest/db/scan?folder=terminalvalues"]
+
+
+def test_pass_returns_the_number_of_lines_added(folder, st, run):
+    put(folder, "bigfiles/review/cut.mp4"); put(folder, "bigfiles/broll/a.mov"); rules(folder, "")
+    assert bf.one_pass() == 2
+    assert bf.one_pass() == 0
+
+
+def test_pass_with_nothing_new_does_not_scan(folder, st, run):
+    put(folder, "bigfiles/review/cut.mp4"); put(folder, "bigfiles/broll/a.mov")
+    put(folder, "bigfiles/broll/~syncthing~b.mov.tmp")
+    rules(folder, "!/bigfiles/broll\n!/bigfiles/review/cut.mp4\n")
+    assert run("pass") == 0
+    assert (folder / ".stignore-bigfiles").read_text() == "!/bigfiles/broll\n!/bigfiles/review/cut.mp4\n"
+    assert st.posts == []
+
+
+def test_pass_does_nothing_while_syncthing_is_down(folder, st, run):
+    put(folder, "bigfiles/review/cut.mp4"); rules(folder, ""); st.down()
+    assert run("pass") == 0 and (folder / ".stignore-bigfiles").read_text() == ""
+
+
+def test_pass_follows_no_link_and_skips_syncthings_own_files(folder, st, run, tmp_path):
+    put(folder, "bigfiles/broll/a.mov")
+    put(tmp_path / "outside", "far.mov"); put(folder, "doc/notes.md")
+    os.symlink(str(tmp_path / "outside"), folder / "bigfiles/linked-dir")
+    os.symlink("../../doc/notes.md", folder / "bigfiles/broll/notes.md")
+    put(folder, "bigfiles/broll/~syncthing~b.mov.tmp")
+    put(folder, "bigfiles/.stversions/old.mov"); put(folder, "bigfiles/x/.stfolder/y.mov")
+    rules(folder, "")
+    assert run("pass") == 0
+    assert (folder / ".stignore-bigfiles").read_text() == "!/bigfiles/broll/a.mov\n"
+
+
+def test_pass_gives_no_line_to_what_never_syncs(folder, st, run):
+    put(folder, "bigfiles/broll/a.mov"); put(folder, "bigfiles/broll/.DS_Store"); put(folder, "bigfiles/review/CLAUDE.md")
+    rules(folder, "")
+    assert run("pass") == 0
+    assert (folder / ".stignore-bigfiles").read_text() == "!/bigfiles/broll/a.mov\n"
+
+
+def test_watch_survives_a_failing_pass(monkeypatch, capsys):
+    calls = []
+
+    def one_pass():
+        calls.append(1)
+        if len(calls) == 1:
+            raise RuntimeError("the first pass broke")
+        return 0
+    monkeypatch.setattr(bf, "one_pass", one_pass)
+    monkeypatch.setattr(bf, "INTERVAL", 0)
+    bf.watch(passes=2)
+    assert len(calls) == 2
+    assert "the first pass broke" in capsys.readouterr().err
+
+
+def test_watch_waits_the_interval_between_passes(monkeypatch):
+    slept = []
+    monkeypatch.setattr(bf, "one_pass", lambda: 0)
+    monkeypatch.setattr(bf.time, "sleep", slept.append)
+    bf.watch(passes=3)
+    assert slept == [60, 60]
+
+
 def test_unsync_removes_a_ds_store_with_the_directory(folder, st, run):
     put(folder, "bigfiles/broll/a.mov"); put(folder, "bigfiles/broll/.DS_Store")
     rules(folder, "!/bigfiles/broll\n"); st.held("bigfiles/broll/a.mov")
