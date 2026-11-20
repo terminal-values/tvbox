@@ -532,8 +532,11 @@ def test_unsync_refuses_until_tvhome_has_it(folder, st, run, capsys, why):
         " or this computer is offline). Nothing was removed.\n")
 
 
-@pytest.mark.parametrize("answer", [None, {"availability": [{"id": TVHOME_ID}], "global": {"version": []}},
-                                    {"availability": [{"id": TVHOME_ID}], "local": {"version": []}}])
+@pytest.mark.parametrize("answer", [
+    None,                                                                   # a 404
+    {"availability": [{"id": TVHOME_ID}], "global": {"version": ["MYBOXAA:2"]}},      # no local
+    {"availability": [{"id": TVHOME_ID}], "local": {"version": ["MYBOXAA:2"]}},       # no global
+    {"availability": [{"id": TVHOME_ID}], "global": {}, "local": {}}])      # no version at all
 def test_unsync_refuses_what_syncthing_cant_vouch_for(folder, st, run, answer):
     put(folder, "bigfiles/a.mov"); rules(folder, "!/bigfiles/a.mov\n")
     if answer is not None:
