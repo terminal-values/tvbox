@@ -878,6 +878,11 @@ def _stuck(state):
     return [p for p in found if isinstance(p, str)] if isinstance(found, list) else []
 
 
+def _first(paths):
+    """The first of a sorted list, and how many more there are."""
+    return paths[0] if len(paths) == 1 else "%s (and %d more)" % (paths[0], len(paths) - 1)
+
+
 def check_up():
     """The check-up's big files check: one result, as a dict."""
     folder, state = _where()
@@ -916,17 +921,29 @@ def check_up():
         here = sum(1 for rel in tree
                    if state_of(folder, rules, set(), rel, tree[rel])[0] in ("here", "sending"))
     said = []
-    if over:
+    if len(over) == 1:
+        said.append("1 file over 10 MB syncs to every member: %s. Move it into bigfiles/." % over[0])
+    elif over:
         said.append("%d files over 10 MB sync to every member; the first is %s. "
                     "Move them into bigfiles/." % (len(over), over[0]))
-    said += ["%s couldn't be moved into bigfiles/: a different file is already there." % p
-             for p in _stuck(state)]
-    said += ["%s links to a big file TVhome doesn't have." % p for p in links]
-    if conflicts:
+    stuck = sorted(_stuck(state))
+    if stuck:
+        said.append("%s couldn't be moved into bigfiles/: a different file is already there."
+                    % _first(stuck))
+    if links:
+        said.append("%s %s to a big file TVhome doesn't have."
+                    % (_first(links), "links" if len(links) == 1 else "link"))
+    if len(conflicts) == 1:
+        said.append("1 conflict copy in bigfiles/: %s. Delete it, or the file it copies, "
+                    "whichever isn't wanted." % conflicts[0])
+    elif conflicts:
         said.append("%d conflict copies in bigfiles/; the first is %s. "
-                    "Delete the one that isn't wanted." % (len(conflicts), conflicts[0]))
-    said += ["%s will never sync: TV keeps names like that out of Syncthing." % p for p in never]
-    if dropped:
+                    "Delete the ones that aren't wanted." % (len(conflicts), conflicts[0]))
+    if never:
+        said.append("%s will never sync: TV keeps names like that out of Syncthing." % _first(never))
+    if dropped == 1:
+        said.append("The list of this box's big files had 1 line that isn't TV's; it's ignored.")
+    elif dropped:
         said.append("The list of this box's big files had %d lines that aren't TV's; "
                     "they're ignored." % dropped)
     if said:
@@ -962,7 +979,8 @@ def main(argv):
             return 3
         return 0
     if argv == ["doctor"]:
-        print(json.dumps(check_up()))
+        # Names as written; one that isn't UTF-8 prints as a replacement character.
+        print(json.dumps(check_up(), ensure_ascii=False).encode("utf-8", "replace").decode("utf-8"))
         return 0
     if argv == ["watch"]:
         watch()

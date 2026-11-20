@@ -129,3 +129,16 @@ def test_bigfiles_check_that_cant_run_is_a_warning(doctor, fakes):
 def test_bigfiles_result_is_passed_on(doctor):
     r, res = doctor(bigfiles='{"id": "bigfiles", "status": "warning", "message": "x", "fix": null}')
     assert res["bigfiles"]["status"] == "warning" and res["bigfiles"]["message"] == "x"
+
+
+def test_bigfiles_check_is_given_a_time_limit(doctor, tmp_path):
+    # A fake timeout records its first argument and runs the rest.
+    fake(tmp_path / "bin", "timeout", 'echo "$*" >> "$TIMEOUT_LOG"; shift; exec "$@"')
+    log = tmp_path / "timeouts"
+    os.environ["TIMEOUT_LOG"] = str(log)
+    try:
+        r, res = doctor()
+    finally:
+        del os.environ["TIMEOUT_LOG"]
+    assert res["bigfiles"]["status"] == "ok"
+    assert "20 tvbox-bigfiles doctor" in log.read_text().splitlines()

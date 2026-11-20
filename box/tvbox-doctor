@@ -77,7 +77,8 @@ else add folder problem "The box can't write to the TVhome Folder. Restart the b
 if cmp -s "$INSIDE/.stignore" "$STIGNORE"; then add stignore ok "The folder's sync rules are TV's."
 else add stignore warning "The folder's .stignore has been changed; the box puts TV's back when it starts (tv stop, then tv start)." start-box; fi
 
-if line=$(tvbox-bigfiles doctor 2>/dev/null) && [ -n "$line" ]; then
+# Under a time limit: it waits for the list's lock, which an unsync holds for a while.
+if line=$(within 20 tvbox-bigfiles doctor 2>/dev/null) && [ -n "$line" ]; then
     results="$results$line,"
 else
     add bigfiles warning "Not checked: the box couldn't check its big files."

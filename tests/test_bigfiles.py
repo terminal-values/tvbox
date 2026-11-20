@@ -1298,6 +1298,12 @@ def test_checkup_names_a_big_file_in_a_document_directory(folder, checkup):
                               "Move them into bigfiles/.")
 
 
+def test_checkup_over_size_in_the_singular(folder, checkup):
+    sparse(folder / "doc/b.mov", 2000)
+    assert checkup()["message"] == ("1 file over 10 MB syncs to every member: doc/b.mov. "
+                                    "Move it into bigfiles/.")
+
+
 def test_checkup_does_not_count_a_symlink_or_follow_one(folder, checkup, tmp_path):
     sparse(folder / "bigfiles/a.mov", 2000)
     (folder / "doc").mkdir()
@@ -1315,6 +1321,12 @@ def test_checkup_says_what_could_not_be_moved(folder, state, checkup):
     assert res["message"] == "doc/b.mov couldn't be moved into bigfiles/: a different file is already there."
 
 
+def test_checkup_stuck_paths_are_one_sentence(folder, state, checkup):
+    (state / "bigfiles-stuck.json").write_text(json.dumps(["doc/z.mov", "doc/c.mov", "doc/m.mov"]))
+    assert checkup()["message"] == ("doc/c.mov (and 2 more) couldn't be moved into bigfiles/: "
+                                    "a different file is already there.")
+
+
 def test_checkup_with_an_empty_stuck_list_is_ok(state, checkup):
     (state / "bigfiles-stuck.json").write_text("[]")
     assert checkup()["status"] == "ok"
@@ -1330,6 +1342,13 @@ def test_checkup_names_a_link_to_a_file_tvhome_doesnt_have(folder, st, checkup):
     assert res["message"] == "doc/lost.mov links to a big file TVhome doesn't have."
 
 
+def test_checkup_dangling_links_are_one_sentence(folder, st, checkup):
+    (folder / "doc").mkdir()
+    for n in "zcm":
+        os.symlink("../bigfiles/%s.mov" % n, folder / ("doc/%s.mov" % n))
+    assert checkup()["message"] == "doc/c.mov (and 2 more) link to a big file TVhome doesn't have."
+
+
 def test_checkup_counts_conflict_copies(folder, st, checkup):
     sparse(folder / "bigfiles/b.sync-conflict-20260101-000000-ABC.mov", 5)
     sparse(folder / "bigfiles/a/x.sync-conflict-20260102-000000-ABC.mov", 5)
@@ -1337,7 +1356,13 @@ def test_checkup_counts_conflict_copies(folder, st, checkup):
     assert res["status"] == "warning"
     assert res["message"] == ("2 conflict copies in bigfiles/; the first is "
                               "bigfiles/a/x.sync-conflict-20260102-000000-ABC.mov. "
-                              "Delete the one that isn't wanted.")
+                              "Delete the ones that aren't wanted.")
+
+
+def test_checkup_one_conflict_copy(folder, checkup):
+    sparse(folder / "bigfiles/b.sync-conflict-1.mov", 5)
+    assert checkup()["message"] == ("1 conflict copy in bigfiles/: bigfiles/b.sync-conflict-1.mov. "
+                                    "Delete it, or the file it copies, whichever isn't wanted.")
 
 
 def test_checkup_warns_of_a_file_that_will_never_sync_but_not_a_ds_store(folder, checkup):
@@ -1349,6 +1374,29 @@ def test_checkup_warns_of_a_file_that_will_never_sync_but_not_a_ds_store(folder,
     assert res["status"] == "warning"
     assert res["message"] == ("bigfiles/notes/CLAUDE.md will never sync: "
                               "TV keeps names like that out of Syncthing.")
+
+
+def test_checkup_one_line_that_isnt_tvs(folder, checkup):
+    (folder / ".stignore-bigfiles").write_text("!/bigfiles/a.mov\n!/src\n")
+    assert checkup()["message"] == ("The list of this box's big files had 1 line that isn't TV's; "
+                                    "it's ignored.")
+
+
+def test_checkup_never_sync_paths_are_one_sentence(folder, checkup):
+    for n in "zcm":
+        sparse(folder / ("bigfiles/%s/CLAUDE.md" % n), 5)
+    assert checkup()["message"] == ("bigfiles/c/CLAUDE.md (and 2 more) will never sync: "
+                                    "TV keeps names like that out of Syncthing.")
+
+
+def test_checkup_prints_names_as_written_and_valid_json(folder, state, run, st, capsys, monkeypatch):
+    monkeypatch.setenv("TVBOX_STIGNORE", str(ROOT / "box" / "stignore"))
+    name = 'doc/caf\u00e9 "x" \\y.mov'
+    (state / "bigfiles-stuck.json").write_text(json.dumps([name]))
+    assert run("doctor") == 0
+    out = capsys.readouterr().out
+    assert len(out.splitlines()) == 1 and "\u00e9" in out and "\\u00e9" not in out
+    assert json.loads(out)["message"].startswith(name + " couldn't")
 
 
 def test_checkup_counts_lines_that_arent_tvs(folder, checkup):
@@ -1368,8 +1416,8 @@ def test_checkup_joins_its_sentences_in_order(folder, state, st, checkup):
     sparse(folder / "bigfiles/AGENTS.md", 5)
     (folder / ".stignore-bigfiles").write_text("!/src\n")
     msg = checkup()["message"]
-    marks = ["files over 10 MB", "couldn't be moved", "links to a big file", "conflict copies",
-             "will never sync", "aren't TV's"]
+    marks = ["over 10 MB", "couldn't be moved", "links to a big file", "conflict cop",
+             "will never sync", "isn't TV's"]
     assert [msg.index(m) for m in marks] == sorted(msg.index(m) for m in marks)
 
 
