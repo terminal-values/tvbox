@@ -24,6 +24,7 @@ import urllib.request
 FILE = ".stignore-bigfiles"
 FOLDER_ID = "terminalvalues"
 TIMEOUT = 10
+MAX_PAGES = 1000
 SPECIAL = "\\*?[]{}"
 
 
@@ -207,26 +208,25 @@ class Syncthing:
     def file(self, rel):
         return self._call("db/file", missing=True, folder=FOLDER_ID, file=rel)
 
-    def _paged(self, path, key, **query):
-        page, got = 1, []
-        while True:
-            answer = self._call(path, folder=FOLDER_ID, page=page, perpage=1000, **query)
-            items = key(answer)
-            got += items
-            if len(items) < 1000:
+    def _paged(self, path, entries, **query):
+        """All entries, page by page, until a page has none. First copy of a name wins."""
+        got = {}
+        for page in range(1, MAX_PAGES + 1):
+            items = entries(self._call(path, folder=FOLDER_ID, page=page, perpage=1000, **query))
+            if not items:
                 return got
-            page += 1
+            for x in items:
+                got.setdefault(x["name"], int(x.get("size", 0)))
+        raise Unreachable("%s: more than %d pages" % (path, MAX_PAGES))
 
     def need(self):
-        def items(a):
+        def entries(a):
             return [x for k in ("progress", "queued", "rest") for x in a.get(k) or []]
-        # Each page holds up to 1000 entries across the three lists.
-        return [(x["name"], int(x.get("size", 0))) for x in
-                self._paged("db/need", items)]
+        return list(self._paged("db/need", entries).items())
 
     def remote_need(self):
-        got = self._paged("db/remoteneed", lambda a: a.get("files") or [], device=self._tvhome_id())
-        return {x["name"] for x in got}
+        return set(self._paged("db/remoteneed", lambda a: a.get("files") or [],
+                               device=self._tvhome_id()))
 
     def my_short_id(self):
         return self._call("system/status")["myID"][:7]

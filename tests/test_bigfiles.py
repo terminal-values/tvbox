@@ -175,6 +175,8 @@ class FakeSyncthing:
         self.need = []          # [(path, size)]
         self.remote_need = set()
         self.my_id = "MYBOXAA-BCDEFGH-IJKLMNO-PQRSTUV-WXYZ234-5672345-ABCDEFG-HIJKLMN"
+        self.page_size = None   # if set, pages hold this many entries whatever perpage says
+        self.stuck = False      # if set, every page is the first page
         self.posts = []         # path and query of each POST
         self.server = None
 
@@ -222,6 +224,8 @@ class FakeSyncthing:
             else:
                 items = [{"name": n, "size": z} for n, z in self.need]
             page, per = int(query.get("page", ["1"])[0]), int(query.get("perpage", ["1000"])[0])
+            per = self.page_size or per
+            page = 1 if self.stuck else page
             items = items[(page - 1) * per:page * per]
             if path == "/rest/db/remoteneed":
                 return 200, {"files": items}
@@ -353,3 +357,28 @@ def test_a_wrong_api_key_is_not_answering(st, tmp_path, monkeypatch):
     (tmp_path / "syncthing" / "config.xml").write_text("<apikey>wrong</apikey>")
     with pytest.raises(bf.Unreachable):
         bf.Syncthing().browse()
+
+
+def test_need_keeps_going_past_a_short_page(st):
+    st.need = [("bigfiles/n%d" % i, i) for i in range(25)]
+    st.page_size = 7            # every page is shorter than the perpage asked for
+    assert bf.Syncthing().need() == [("bigfiles/n%d" % i, i) for i in range(25)]
+    st.remote_need = {"bigfiles/r%d" % i for i in range(25)}
+    assert bf.Syncthing().remote_need() == st.remote_need
+
+
+def test_need_returns_a_name_seen_on_two_pages_once(st):
+    st.need = [("bigfiles/a", 1), ("bigfiles/b", 2), ("bigfiles/a", 1), ("bigfiles/c", 3)]
+    st.page_size = 2
+    assert bf.Syncthing().need() == [("bigfiles/a", 1), ("bigfiles/b", 2), ("bigfiles/c", 3)]
+
+
+def test_a_server_that_ignores_page_is_unreachable(st, monkeypatch):
+    monkeypatch.setattr(bf, "MAX_PAGES", 5)
+    st.need = [("bigfiles/a", 1), ("bigfiles/b", 2)]
+    st.stuck = True
+    with pytest.raises(bf.Unreachable):
+        bf.Syncthing().need()
+    st.remote_need = {"bigfiles/a"}
+    with pytest.raises(bf.Unreachable):
+        bf.Syncthing().remote_need()
