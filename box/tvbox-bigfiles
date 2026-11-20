@@ -730,6 +730,8 @@ def _symlink_over(path, link, st, rename_to=None):
         if not _same(st, path):
             raise OSError("it changed while it was being moved")
         if rename_to is not None:
+            if os.path.lexists(rename_to):  # a rename would replace it
+                raise OSError("a file arrived at %s while this one was being moved" % rename_to)
             os.rename(path, rename_to)
     except BaseException:
         os.remove(tmp)
@@ -756,6 +758,10 @@ def _move_out(folder, rules, rel, target, st):
     os.makedirs(os.path.dirname(dst), exist_ok=True)
     try:
         os.link(src, dst)
+    except FileExistsError:
+        # Something arrived at the target meanwhile, such as a fetch from
+        # TVhome finishing. Both stay; the next pass compares them.
+        raise OSError("a file arrived at %s while this one was being moved" % target)
     except OSError:
         _symlink_over(src, link, st, rename_to=dst)  # no hard links here
         return True
@@ -769,6 +775,7 @@ def sweep(rules, st):
     this box made: another box's file is that box's to move. The (from, to)
     pairs moved. Run under the lock; the caller saves the lines it adds."""
     folder, state = _where()
+    filecmp.clear_cache()  # it keeps every comparison, and the watcher runs for as long as the box
     big = _env_number("TVBOX_BIG_BYTES", 10485760)
     settle = _env_number("TVBOX_SETTLE", 60)
     moved, stuck, me = [], [], None

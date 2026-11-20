@@ -1221,3 +1221,39 @@ def test_sweep_goes_on_past_any_failure_of_one_file(folder, st, run, monkeypatch
     assert (folder / ".stignore-bigfiles").read_text() == "!/bigfiles/doc/b.mp4\n"
     err = capsys.readouterr().err
     assert len(err.splitlines()) == 1 and "doc/a.mp4" in err and "something nobody foresaw" in err
+
+
+@pytest.mark.parametrize("error", [FileExistsError(17, "File exists"),     # it arrived first
+                                   PermissionError(1, "Operation not permitted")])  # no hard links, and it arrived
+def test_sweep_never_overwrites_a_target_that_arrives_during_the_move(folder, state, st, run, monkeypatch, error):
+    f = put(folder, "doc/talks/x.mp4", size=2000); old(f)
+    target = folder / "bigfiles/doc/talks/x.mp4"
+    link, calls = bf.os.link, []
+
+    def arrives_first(src, dst, **kw):
+        calls.append(dst)
+        if len(calls) > 1:
+            return link(src, dst, **kw)
+        with open(dst, "w") as out:       # Syncthing finishes a fetch of TVhome's file
+            out.write("other" * 400)
+        raise error
+    monkeypatch.setattr(bf.os, "link", arrives_first)
+    symlink, made = bf.os.symlink, []
+    monkeypatch.setattr(bf.os, "symlink", lambda *a, **kw: (made.append(a), symlink(*a, **kw)))
+    assert run("pass") == 0
+    assert target.read_text() == "other" * 400
+    assert f.is_file() and not f.is_symlink() and f.read_text() == "12345" * 400
+    assert not list((folder / "doc/talks").glob(".syncthing.*"))
+    if isinstance(error, FileExistsError):
+        assert made == []                   # no fallback was even begun
+    assert run("pass") == 0                 # the next pass finds the two differ
+    assert len(calls) == 1 and target.read_text() == "other" * 400 and not f.is_symlink()
+    assert json.loads((state / "bigfiles-stuck.json").read_text()) == ["doc/talks/x.mp4"]
+
+
+def test_sweep_starts_each_pass_with_no_remembered_comparisons(folder, st, run, monkeypatch):
+    cleared = []
+    clear = bf.filecmp.clear_cache
+    monkeypatch.setattr(bf.filecmp, "clear_cache", lambda: (cleared.append(1), clear()))
+    assert run("pass") == 0 and run("pass") == 0
+    assert len(cleared) == 2
