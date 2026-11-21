@@ -9,6 +9,9 @@ first) to $FAKE_LOG. Behaviour:
   FAKE_EXEC_OUT=...    what exec prints
   FAKE_EXEC_FAILS=1    exec exits 1 (the command isn't in the box)
   FAKE_EXEC_STATUS=N   exec exits N (after printing FAKE_EXEC_OUT, if set)
+  FAKE_MISSING=NAME    an exec of tv's probe, sh -c 'command -v NAME ...', exits 1
+                       for this NAME and 0 for any other, whatever the FAKE_EXEC_
+                       settings above say
   FAKE_PULL_FAILS=1    pulling an image fails (offline)
   stats                answers in each runtime's own --format json shape
 """
@@ -51,6 +54,10 @@ if verb == "stats":
         print(json.dumps([{"name": "tvbox", "cpu_percent": "3.00%",
                            "mem_usage": "408.9MB / 1.074GB"}]))
     sys.exit(0)
+probe = next((args[i + 2] for i in range(len(args) - 2)
+              if args[i:i + 2] == ["sh", "-c"] and args[i + 2].startswith("command -v ")), None)
+if verb == "exec" and probe is not None:
+    sys.exit(1 if probe.split()[2] == os.environ.get("FAKE_MISSING") else 0)
 if verb == "exec" and os.environ.get("FAKE_EXEC_FAILS") == "1":
     sys.exit(1)
 if verb == "exec" and ("FAKE_EXEC_OUT" in os.environ or "FAKE_EXEC_STATUS" in os.environ):

@@ -1683,7 +1683,7 @@ def test_phone_on_a_box_from_before_it(box):
     # The app updates itself before the box does: say so, not the runtime's error.
     box.runtimes("docker")
     box.configure()
-    r = box.tv("phone", "--json", FAKE_STATE="running", FAKE_EXEC_FAILS="1")
+    r = box.tv("phone", "--json", FAKE_STATE="running", FAKE_MISSING="tvbox-phone")
     assert r.returncode == 1
     assert "tv update" in r.stderr
     assert not [c for c in box.calls() if c[-1:] == ["tvbox-phone"] or c[-2:] == ["tvbox-phone", "--json"]]
@@ -1853,14 +1853,34 @@ def test_sync_takes_a_name_starting_with_a_dash(box):
     box.log.write_text("")
     tv_in(box, folder, "unsync", "--", "-odd-name.mov")
     assert sent(box) == ["unsync", "./-odd-name.mov"]
+    # After --, an option's name is a path too.
+    box.log.write_text("")
+    tv_in(box, folder / "bigfiles", "sync", "--wait", "--", "a.mov", "--json")
+    assert sent(box) == ["sync", "--wait", "bigfiles/a.mov", "bigfiles/--json"]
+
+
+@pytest.mark.parametrize("cwd", ["bigfiles", "bigfiles/talks"])
+def test_sync_refuses_an_empty_path(box, cwd):
+    # As from an unset shell variable: not the working directory.
+    folder = big_folder(box)
+    for args in (["sync", ""], ["unsync", ""], ["unsync", "talks", ""]):
+        r = tv_in(box, folder / cwd, *args)
+        assert r.returncode == 2, (args, r.stderr)
+        assert "An empty path isn't a file in the TVhome Folder." in r.stderr
+    assert sent(box) is None
 
 
 @pytest.mark.parametrize("args,usage", [
     (["sync", "--json", "bigfiles/talks/x.mp4"], "Usage: tv sync [--wait] [PATH...]  or  tv sync --json"),
     (["sync", "--wait"], "Usage: tv sync [--wait] [PATH...]  or  tv sync --json"),
     (["sync", "--bogus"], "Usage: tv sync [--wait] [PATH...]  or  tv sync --json"),
+    (["sync", "bigfiles/talks/x.mp4", "--json"], "Usage: tv sync [--wait] [PATH...]  or  tv sync --json"),
+    (["sync", "bigfiles/talks/x.mp4", "--wait"], "Usage: tv sync [--wait] [PATH...]  or  tv sync --json"),
+    (["sync", "bigfiles/talks/x.mp4", "-x"], "Usage: tv sync [--wait] [PATH...]  or  tv sync --json"),
     (["unsync"], "Usage: tv unsync PATH..."),
     (["unsync", "--"], "Usage: tv unsync PATH..."),
+    (["unsync", "-x"], "Usage: tv unsync PATH..."),
+    (["unsync", "bigfiles/talks", "--wait"], "Usage: tv unsync PATH..."),
 ])
 def test_sync_usage(box, args, usage):
     folder = big_folder(box)
@@ -1877,11 +1897,21 @@ def test_unsync_passes_paths_and_the_boxs_status(box):
     assert "TVhome doesn't have it yet." in r.stdout
     assert "before big files" not in r.stdout + r.stderr
     assert sent(box) == ["unsync", "doc/talks/x.mp4"]
-    for status in ("0", "2", "3"):
-        r = tv_in(box, folder, "unsync", "bigfiles/talks", FAKE_EXEC_STATUS=status)
-        assert r.returncode == int(status)
-        r = tv_in(box, folder, "sync", "bigfiles/talks", FAKE_EXEC_STATUS=status)
-        assert r.returncode == int(status)
+    # Every status is the program's own, 127 included: tv adds nothing.
+    for status in ("0", "1", "2", "3", "127"):
+        for args in (["unsync", "bigfiles/talks"], ["sync", "bigfiles/talks"], ["sync"]):
+            r = tv_in(box, folder, *args, FAKE_EXEC_STATUS=status)
+            assert (r.returncode, r.stdout, r.stderr) == (int(status), "", ""), (args, status)
+
+
+def test_sync_asks_the_box_for_the_program_first(box):
+    folder = big_folder(box)
+    tv_in(box, folder, "sync", "bigfiles/talks", FAKE_EXEC_STATUS="1")
+    execs = [c for c in box.calls() if len(c) > 1 and c[1] == "exec"]
+    assert execs[-1][-3:] == ["tvbox-bigfiles", "sync", "bigfiles/talks"]
+    assert execs[-2][-3:] == ["sh", "-c", "command -v tvbox-bigfiles >/dev/null 2>&1"]
+    calls = box.calls()
+    assert calls[calls.index(execs[-1]) - 1] == execs[-2]
 
 
 def test_sync_needs_the_box(box):
@@ -1893,13 +1923,15 @@ def test_sync_needs_the_box(box):
     assert sent(box) is None
 
 
-@pytest.mark.parametrize("status", ["126", "127"])
-def test_sync_on_an_older_box_says_to_update(box, status):
+def test_sync_on_an_older_box_says_to_update(box):
+    # Apple's container exits 1 for a missing command, as tvbox-bigfiles does
+    # for a refusal, so tv asks the box whether it has the program.
     folder = big_folder(box)
     for args in (["sync"], ["sync", "bigfiles/talks"], ["unsync", "bigfiles/talks"]):
-        r = tv_in(box, folder, *args, FAKE_EXEC_STATUS=status)
+        r = tv_in(box, folder, *args, FAKE_MISSING="tvbox-bigfiles", FAKE_EXEC_STATUS="1")
         assert r.returncode == 1
         assert "This box is from before big files. Get the new one with: tv update" in r.stderr
+    assert sent(box) is None
 
 
 def test_help_lists_sync_and_unsync():

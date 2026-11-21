@@ -838,8 +838,10 @@ tidy_path() {
 # needn't exist (a big file not fetched yet), so it's worked out as text, from
 # the physical working directory; a symlink in it isn't followed, since the
 # box follows those. The folder may be named by its physical path or as
-# configured, which differ when it's reached through a symlink.
+# configured, which differ when it's reached through a symlink. An empty ARG
+# (an unset variable, say) is refused, not taken as the working directory.
 folder_rel() {
+    [ -n "$1" ] || die 2 "An empty path isn't a file in the TVhome Folder."
     case $1 in /*) p=$1 ;; *) p=$(env pwd -P)/$1 ;; esac
     p=$(tidy_path "$p")
     root=$(physical_dir "$FOLDER") || die 2 "The TVhome Folder, $FOLDER, isn't there."
@@ -852,15 +854,14 @@ folder_rel() {
 }
 
 # Run tvbox-bigfiles in the box with these arguments, exiting with its status.
+# The box is asked first whether it has it: Apple's container exits 1 for a
+# command that isn't there, as tvbox-bigfiles does when it refuses.
 in_box_bigfiles() {
     need_box
+    in_box sh -c 'command -v tvbox-bigfiles >/dev/null 2>&1' </dev/null >/dev/null 2>&1 ||
+        die 1 "This box is from before big files. Get the new one with: tv update"
     in_box tvbox-bigfiles "$@"
-    status=$?
-    # 126 and 127: the runtime couldn't find or run it.
-    case $status in
-        126|127) die 1 "This box is from before big files. Get the new one with: tv update" ;;
-    esac
-    exit "$status"
+    exit $?
 }
 
 # tvbox-bigfiles takes no --, so a path that starts with a dash gets ./ in front.
@@ -869,14 +870,15 @@ dash_safe() { case $1 in -*) printf './%s\n' "$1" ;; *) printf '%s\n' "$1" ;; es
 SYNC_USAGE="Usage: tv sync [--wait] [PATH...]  or  tv sync --json"
 
 # tv sync [--wait] [PATH...], tv sync --json: list TV's big files, or fetch some.
+# Options come before the paths; after --, everything is a path.
 cmd_sync() {
     need_config
-    wait= json=
+    wait= json= ended=
     while [ $# -gt 0 ]; do
         case $1 in
             --wait) wait=--wait; shift ;;
             --json) json=--json; shift ;;
-            --) shift; break ;;
+            --) ended=1; shift; break ;;
             -*) die 2 "$SYNC_USAGE" ;;
             *) break ;;
         esac
@@ -887,19 +889,29 @@ cmd_sync() {
     fi
     [ -z "$json" ] || die 2 "$SYNC_USAGE"
     n=$#
-    for arg do folder_rel "$arg"; set -- "$@" "$(dash_safe "$rel")"; done
+    for arg do
+        if [ -z "$ended" ]; then
+            case $arg in --) ended=1; continue ;; -*) die 2 "$SYNC_USAGE" ;; esac
+        fi
+        folder_rel "$arg"; set -- "$@" "$(dash_safe "$rel")"
+    done
     shift "$n"
     in_box_bigfiles sync $wait "$@"
 }
 
-# tv unsync PATH...: remove this computer's copy of big files.
+# tv unsync PATH...: remove this computer's copy of big files. It has no
+# options, so before -- anything that looks like one is a usage error.
 cmd_unsync() {
     need_config
-    [ $# -gt 0 ] && [ "$1" = -- ] && shift
-    [ $# -gt 0 ] || die 2 "Usage: tv unsync PATH..."
-    n=$#
-    for arg do folder_rel "$arg"; set -- "$@" "$(dash_safe "$rel")"; done
+    n=$# ended=
+    for arg do
+        if [ -z "$ended" ]; then
+            case $arg in --) ended=1; continue ;; -*) die 2 "Usage: tv unsync PATH..." ;; esac
+        fi
+        folder_rel "$arg"; set -- "$@" "$(dash_safe "$rel")"
+    done
     shift "$n"
+    [ $# -gt 0 ] || die 2 "Usage: tv unsync PATH..."
     in_box_bigfiles unsync "$@"
 }
 
