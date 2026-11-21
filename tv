@@ -621,7 +621,7 @@ urlencode_path() {
 link_refusal() {
     [ -n "$1" ] || return 0
     first=${1%%/*}
-    case $first in doc|www|ledger|entity|site|users) ;; *) echo git; return ;; esac
+    case $first in doc|www|ledger|entity|site|users|bigfiles) ;; *) echo git; return ;; esac
     hidden=
     old=$IFS; IFS=/; set -f
     for part in $1; do
@@ -986,12 +986,33 @@ cmd_open() {
     "$opener" "$resolved" || die 1 "$opener couldn't open it."
 }
 
+# True if $rel is under bigfiles/, or $logical is a symlink pointing into it.
+is_big_path() {
+    case $rel in bigfiles/*) return 0 ;; esac
+    [ -L "$logical" ] || return 1
+    case $(readlink "$logical") in *bigfiles/*) return 0 ;; esac
+    return 1
+}
+
+# Print $1 as one shell word: bare if it has only A-Za-z0-9._/-, else in
+# single quotes, with each single quote written '\''.
+shell_word() {
+    case $1 in
+        ''|*[!A-Za-z0-9._/-]*) printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")" ;;
+        *) printf '%s' "$1" ;;
+    esac
+}
+
 # Resolve $logical to $resolved and say why not, returning tv open's exit
 # status, if it is gone (3), outside the folder (2) or would run code (1).
 # With --print the code check is skipped: nothing is opened.
 open_check() {
     resolved=$(real_path "$logical") || { say "$logical"
-        echo "That file isn't on this computer yet. Syncthing may not have brought it, or it's been deleted." >&2
+        if is_big_path; then
+            echo "That's a big file this computer hasn't fetched. Fetch it with: tv sync $(shell_word "$rel")" >&2
+        else
+            echo "That file isn't on this computer yet. Syncthing may not have brought it, or it's been deleted." >&2
+        fi
         return 3; }
     case $resolved in
         "$root"|"$root"/*) ;;

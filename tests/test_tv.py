@@ -1483,6 +1483,41 @@ def test_open_a_dangling_symlink_is_missing(box):
     assert r.returncode == 3 and "isn't on this computer yet" in r.stderr
 
 
+FETCH = "That's a big file this computer hasn't fetched. Fetch it with: tv sync "
+
+
+@pytest.mark.parametrize("link, target, shown", [
+    ("tvhome://folder/bigfiles/broll/a.mov", None, "bigfiles/broll/a.mov"),
+    ("tvhome://folder/doc/clip.mov", "../bigfiles/broll/a.mov", "doc/clip.mov"),
+])
+def test_open_says_how_to_fetch_a_big_file_that_isnt_here(box, link, target, shown):
+    folder = openable(box)
+    if target:
+        (folder / "doc" / "clip.mov").symlink_to(target)
+    for extra in ([], ["--print"]):
+        r = box.tv("open", *extra, link)
+        assert (r.returncode, r.stdout) == (3, f"{folder}/{shown}\n")
+        assert FETCH + shown in r.stderr
+        assert "Syncthing" not in r.stderr
+
+
+def test_open_quotes_a_big_file_name_for_the_shell(box):
+    folder = openable(box)
+    r = box.tv("open", "tvhome://folder/bigfiles/broll/sf%20it's.mov")
+    assert r.returncode == 3
+    assert FETCH + "'bigfiles/broll/sf it'\\''s.mov'\n" in r.stderr
+
+
+def test_open_still_says_not_here_for_a_document(box):
+    folder = openable(box)
+    (folder / "doc" / "elsewhere.md").symlink_to("../nowhere/x.md")
+    for name in ("missing.md", "elsewhere.md"):
+        r = box.tv("open", f"tvhome://folder/doc/{name}")
+        assert r.returncode == 3
+        assert "isn't on this computer yet" in r.stderr
+        assert "big file" not in r.stderr
+
+
 def test_open_refuses_a_symlink_out(box, tmp_path):
     folder = openable(box)
     (box.home / "outside").mkdir()
