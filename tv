@@ -815,6 +815,94 @@ cmd_link() {
     fi
 }
 
+# Path $1 with . and .. resolved in the text, without asking the disk, and
+# no empty components (so no trailing slash). Relative stays relative. The
+# separator is a pattern: a Mac's awk splits at newlines too when it's "/".
+tidy_path() {
+    P=$1 awk 'BEGIN {
+        p = ENVIRON["P"]; abs = substr(p, 1, 1) == "/"
+        n = split(p, part, /\//); k = 0
+        for (i = 1; i <= n; i++) {
+            if (part[i] == "" || part[i] == ".") continue
+            if (part[i] == ".." && k > 0 && out[k] != "..") { k--; continue }
+            if (part[i] == ".." && abs) continue
+            out[++k] = part[i]
+        }
+        s = ""
+        for (i = 1; i <= k; i++) s = s (i > 1 ? "/" : "") out[i]
+        printf "%s", (abs ? "/" : "") s
+    }'
+}
+
+# folder_rel ARG: set rel to ARG as a path in the TVhome Folder, or die. ARG
+# needn't exist (a big file not fetched yet), so it's worked out as text, from
+# the physical working directory; a symlink in it isn't followed, since the
+# box follows those. The folder may be named by its physical path or as
+# configured, which differ when it's reached through a symlink.
+folder_rel() {
+    case $1 in /*) p=$1 ;; *) p=$(env pwd -P)/$1 ;; esac
+    p=$(tidy_path "$p")
+    root=$(physical_dir "$FOLDER") || die 2 "The TVhome Folder, $FOLDER, isn't there."
+    given=$(tidy_path "$FOLDER")
+    case $p in
+        "$root"/*) rel=${p#"$root"/} ;;
+        "$given"/*) rel=${p#"$given"/} ;;
+        *) die 2 "$1 isn't in the TVhome Folder ($FOLDER)." ;;
+    esac
+}
+
+# Run tvbox-bigfiles in the box with these arguments, exiting with its status.
+in_box_bigfiles() {
+    need_box
+    in_box tvbox-bigfiles "$@"
+    status=$?
+    # 126 and 127: the runtime couldn't find or run it.
+    case $status in
+        126|127) die 1 "This box is from before big files. Get the new one with: tv update" ;;
+    esac
+    exit "$status"
+}
+
+# tvbox-bigfiles takes no --, so a path that starts with a dash gets ./ in front.
+dash_safe() { case $1 in -*) printf './%s\n' "$1" ;; *) printf '%s\n' "$1" ;; esac; }
+
+SYNC_USAGE="Usage: tv sync [--wait] [PATH...]  or  tv sync --json"
+
+# tv sync [--wait] [PATH...], tv sync --json: list TV's big files, or fetch some.
+cmd_sync() {
+    need_config
+    wait= json=
+    while [ $# -gt 0 ]; do
+        case $1 in
+            --wait) wait=--wait; shift ;;
+            --json) json=--json; shift ;;
+            --) shift; break ;;
+            -*) die 2 "$SYNC_USAGE" ;;
+            *) break ;;
+        esac
+    done
+    if [ $# -eq 0 ]; then
+        [ -z "$wait" ] || die 2 "$SYNC_USAGE"
+        in_box_bigfiles list $json
+    fi
+    [ -z "$json" ] || die 2 "$SYNC_USAGE"
+    n=$#
+    for arg do folder_rel "$arg"; set -- "$@" "$(dash_safe "$rel")"; done
+    shift "$n"
+    in_box_bigfiles sync $wait "$@"
+}
+
+# tv unsync PATH...: remove this computer's copy of big files.
+cmd_unsync() {
+    need_config
+    [ $# -gt 0 ] && [ "$1" = -- ] && shift
+    [ $# -gt 0 ] || die 2 "Usage: tv unsync PATH..."
+    n=$#
+    for arg do folder_rel "$arg"; set -- "$@" "$(dash_safe "$rel")"; done
+    shift "$n"
+    in_box_bigfiles unsync "$@"
+}
+
 # The physical path of $1 with every symlink followed, files included: each hop
 # is read from where the link really is, so ../ in a link means what the disk
 # means. Fails if it's dangling or loops (more than 40 hops).
@@ -1173,6 +1261,8 @@ tv: Terminal Values' box.
   tv pages [PAGE]  open TVhome Pages (or one, by its path in www/)
   tv link PATH     print a TVhome link for a file in the folder (and copy it)
   tv open LINK     open your own copy of a TVhome link's file (--print: just its path)
+  tv sync [PATH]   list TV's big files, or fetch one (a file, a directory, or a link to one)
+  tv unsync PATH   remove this computer's copy of a big file; TVhome keeps its own
   tv shell         a shell in the box, in the TVhome Folder
   tv run CMD ...   run any command in the box, in the TVhome Folder
   tv import-key    bring in your saved age key (tv import-key < file)
@@ -1211,6 +1301,8 @@ case $cmd in
     claude-rc) cmd_claude_rc "$@" ;;
     link) cmd_link "$@" ;;
     open) cmd_open "$@" ;;
+    sync) cmd_sync "$@" ;;
+    unsync) cmd_unsync "$@" ;;
     decode-link) decode_link "${1:-}" && printf '%s\t%s\n' "$rel" "$isdir" || { echo "$why" >&2; exit 2; } ;;
     import-key) cmd_import_key "$@" ;;
     export-key) cmd_export_key "$@" ;;
@@ -1223,7 +1315,7 @@ case $cmd in
     help|-h|--help) usage ;;
     *)  # A near miss gets a suggestion: tv catchup, tv catch_up, tv Status.
         near=$(printf '%s' "$cmd" | tr 'A-Z_' 'a-z-')
-        for c in join start stop status stats identity doctor catch-up changes push phone claude-rc git passage run shell pages link open \
+        for c in join start stop status stats identity doctor catch-up changes push phone claude-rc git passage run shell pages link open sync unsync \
                  import-key export-key folder move update uninstall; do
             [ "$(printf '%s' "$c" | tr -d -)" = "$(printf '%s' "$near" | tr -d -)" ] && near=$c && break
             c=

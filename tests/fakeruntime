@@ -8,6 +8,7 @@ first) to $FAKE_LOG. Behaviour:
   FAKE_RUN_FAILS=1     making the box fails (as when its port is taken)
   FAKE_EXEC_OUT=...    what exec prints
   FAKE_EXEC_FAILS=1    exec exits 1 (the command isn't in the box)
+  FAKE_EXEC_STATUS=N   exec exits N (after printing FAKE_EXEC_OUT, if set)
   FAKE_PULL_FAILS=1    pulling an image fails (offline)
   stats                answers in each runtime's own --format json shape
 """
@@ -52,9 +53,10 @@ if verb == "stats":
     sys.exit(0)
 if verb == "exec" and os.environ.get("FAKE_EXEC_FAILS") == "1":
     sys.exit(1)
-if verb == "exec" and "FAKE_EXEC_OUT" in os.environ:
-    print(os.environ["FAKE_EXEC_OUT"])
-    sys.exit(0)
+if verb == "exec" and ("FAKE_EXEC_OUT" in os.environ or "FAKE_EXEC_STATUS" in os.environ):
+    if "FAKE_EXEC_OUT" in os.environ:
+        print(os.environ["FAKE_EXEC_OUT"])
+    sys.exit(int(os.environ.get("FAKE_EXEC_STATUS", "0")))
 if verb == "inspect":
     if state == "absent":
         print("no such container", file=sys.stderr)
