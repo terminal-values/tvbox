@@ -305,6 +305,8 @@ class FakeSyncthing:
         if path == "/rest/db/completion":
             if query.get("device", [""])[0] != TVHOME_ID:
                 return 404, {}
+            if self.remote_state is None:
+                return 200, {"completion": 100}     # Syncthing says nothing of TVhome's state
             return 200, {"completion": 100, "remoteState": self.remote_state}
         if path in ("/rest/db/need", "/rest/db/remoteneed"):
             if path == "/rest/db/remoteneed":
@@ -492,11 +494,12 @@ def test_a_document_is_asked_of_the_documents_folder(st):
     assert st.requests[0] == ("GET", "/rest/db/file?folder=terminalvalues&file=doc%2Fx.mp4")
 
 
-@pytest.mark.parametrize("remote, shared", [("valid", True), ("paused", True),
-                                            ("notSharing", False), ("unknown", False)])
-def test_shared_says_whether_tvhome_shares_the_big_files_folder(st, remote, shared):
+@pytest.mark.parametrize("remote, sharing", [("valid", "yes"), ("notSharing", "no"), ("paused", "unknown"),
+                                             ("unknown", "unknown"), (None, "unknown"), (["valid"], "unknown")])
+def test_sharing_says_whether_tvhome_shares_the_big_files_folder(st, remote, sharing):
     st.remote_state = remote
-    assert bf.Syncthing().shared() is shared
+    assert bf.Syncthing().sharing() == sharing
+    assert st.requests[-1] == ("GET", "/rest/db/completion?folder=terminalvalues-bigfiles&device=" + TVHOME_ID)
 
 
 def test_a_scan_syncthing_doesnt_answer_in_time_is_not_an_error(st):
@@ -1430,6 +1433,34 @@ def test_sweep_starts_each_pass_with_no_remembered_comparisons(folder, st, run, 
     monkeypatch.setattr(bf.filecmp, "clear_cache", lambda: (cleared.append(1), clear()))
     assert run("pass") == 0 and run("pass") == 0
     assert len(cleared) == 2
+
+
+@pytest.mark.parametrize("remote", ["notSharing", "unknown", "paused", None])
+def test_pass_sweeps_nothing_unless_tvhome_shares_big_files(folder, state, st, run, remote):
+    # Moved while TVhome doesn't take big files, a document TVhome already has
+    # would become a link there to a file it holds nowhere.
+    f = put(folder, "doc/talks/x.mp4", size=2000); old(f)
+    put(folder, "bigfiles/broll/a.mov")
+    rules(folder, ""); st.remote_state = remote
+    assert run("pass") == 0
+    assert f.is_file() and not f.is_symlink() and not (folder / "bigfiles/doc").exists()
+    assert (folder / LIST).read_text() == "!/broll/a.mov\n"     # the first half runs regardless
+    assert not (state / "bigfiles-swept.log").exists()
+    st.remote_state = "valid"
+    assert run("pass") == 0
+    assert os.readlink(f) == "../../bigfiles/doc/talks/x.mp4"
+
+
+def test_pass_sweeps_nothing_when_syncthing_cant_say_whether_tvhome_shares(folder, st, run, monkeypatch):
+    f = put(folder, "doc/x.mp4", size=2000); old(f)
+    put(folder, "bigfiles/a.mov"); rules(folder, "")
+
+    def silent(self):
+        raise bf.Unreachable("db/completion: timed out")
+    monkeypatch.setattr(bf.Syncthing, "sharing", silent)
+    assert run("pass") == 0
+    assert f.is_file() and not f.is_symlink()
+    assert (folder / LIST).read_text() == "!/a.mov\n"
 
 
 # --- doctor: the check-up's big files check ---------------------------------

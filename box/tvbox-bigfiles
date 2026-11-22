@@ -358,11 +358,17 @@ class Syncthing:
             return False
         return True
 
-    def shared(self):
-        """Whether TVhome shares the big files' folder with this box."""
+    def sharing(self):
+        """Whether TVhome shares the big files' folder with this box: "yes";
+        "no", when TVhome is connected and doesn't; "unknown" when TVhome
+        isn't connected, has the folder paused, or Syncthing doesn't say."""
         answer = self._call("db/completion", folder=BIG, device=self._tvhome_id())
         state = answer.get("remoteState") if isinstance(answer, dict) else None
-        return state not in (None, "notSharing", "unknown")
+        if state == "valid":
+            return "yes"
+        if state == "notSharing":
+            return "no"
+        return "unknown"
 
     # The documents' folder: one read, for the sweep.
 
@@ -409,7 +415,7 @@ def human(size):
 def list_files(as_json):
     folder, state = _where()
     api = Syncthing()
-    if not api.shared():
+    if api.sharing() != "yes":
         if as_json:
             print(json.dumps({"shared": False, "files": [], "followed": []}))
         else:
@@ -465,7 +471,7 @@ def status():
     only Syncthing and the sweep's log."""
     folder, state = _where()
     api = Syncthing()
-    shared = api.shared()
+    shared = api.sharing() == "yes"
     need_files = need_bytes = sending = total = 0
     if shared:
         tree = api.browse()
@@ -1140,8 +1146,9 @@ def sweep(rules, st):
 
 def one_pass():
     """Give a line to every file a member has put under bigfiles/ that no line
-    covers, so that what's on disk is shared, then sweep the big files out of
-    the document directories. The number of lines the first step added."""
+    covers, so that what's on disk is shared, then, if TVhome shares big files
+    with this box, sweep the big files out of the document directories. The
+    number of lines the first step added."""
     folder, state = _where()
     api = Syncthing()
     try:
@@ -1158,7 +1165,13 @@ def one_pass():
                     added += 1
             except ValueError:
                 pass  # a name no line can hold
-        moved = sweep(rules, api)
+        # Only into a folder TVhome takes: moved while it doesn't, a document
+        # it already has would become a link there to a file it holds nowhere.
+        try:
+            sweeping = api.sharing() == "yes"
+        except Unreachable:
+            sweeping = False
+        moved = sweep(rules, api) if sweeping else []
         if rules.save() or moved:
             api.scan()
     return added
@@ -1228,7 +1241,7 @@ def check_up():
     folder, state = _where()
     try:
         api = Syncthing()
-        if not api.shared():
+        if api.sharing() != "yes":
             return {"id": "bigfiles", "status": "warning", "fix": None,
                     "message": NOT_SHARED + " If you have only just updated, ask Danny."}
         tree = api.browse()
