@@ -871,7 +871,13 @@ def _unsync(folder, rules, api, args, targets):
     seen = {f: _seen(os.path.join(folder, f)) for f in every}
     if every:
         tvhome_id = api._tvhome_id()
-        api.scan(every, timeout=max(TIMEOUT, _wait()))
+        try:
+            api.scan(every, timeout=max(TIMEOUT, _wait()))
+        except Silent:
+            # Syncthing took the scan and is still hashing: a big file takes a while.
+            reading = next(t for t in targets if files[t])
+            print("The box is still reading %s. Try again shortly." % reading, file=sys.stderr)
+            return 1
         answers = {f: api.file(f) for f in every}
         # Syncthing doesn't hash an ignored file, so its record says nothing of
         # what's on disk. Listing it again lets Syncthing find out.

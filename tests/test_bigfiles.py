@@ -2526,3 +2526,18 @@ def test_checkup_says_nothing_of_such_a_name_a_directory_line_covers(folder, che
     unlistable(folder / "bigfiles/review")
     rules(folder, "!/review\n")
     assert checkup()["status"] == "ok"
+
+
+# --- unsync: a scan that takes too long, a name TV never syncs ------------------
+
+@pytest.mark.parametrize("first", [[], ["bigfiles/gone.mov"]])
+def test_unsync_while_the_box_is_still_reading_the_file_changes_nothing(folder, st, run, capsys, monkeypatch, first):
+    monkeypatch.setattr(bf, "TIMEOUT", 0.3); monkeypatch.setenv("TVBOX_WAIT", "0.3")
+    put(folder, "bigfiles/broll/a.mov"); rules(folder, "!/gone.mov\n!/broll/a.mov\n"); st.held("bigfiles/broll/a.mov")
+    st.silent_scans = True              # a scan of a big file can take longer than the wait
+    assert run("unsync", *first, "bigfiles/broll/a.mov") == 1
+    # the first target with something here to read
+    assert capsys.readouterr().err == "The box is still reading bigfiles/broll/a.mov. Try again shortly.\n"
+    assert (folder / "bigfiles/broll/a.mov").exists()
+    assert (folder / LIST).read_text() == "!/gone.mov\n!/broll/a.mov\n"
+    assert asked_to_scan(st) == ["/rest/db/scan?folder=terminalvalues-bigfiles&sub=broll%2Fa.mov"]
