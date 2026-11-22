@@ -840,7 +840,7 @@ def _unsync(folder, rules, api, args, targets):
             api.scan()
             for f in loose:
                 print("%s isn't being synced right now, so TVhome may not have what's on this computer."
-                      % f + (" It has a character Syncthing's rules can't name, so it can't be synced"
+                      % (_shown(f) if f in unlistable else f) + (" It has a character Syncthing's rules can't name, so it can't be synced"
                              " by itself: sync the directory it is in, then try again."
                              if f in unlistable else " It will be shortly: try again in a minute."),
                       file=sys.stderr)

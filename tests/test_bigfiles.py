@@ -2018,7 +2018,7 @@ def test_unsync_says_why_it_cant_list_an_ignored_file_again(folder, st, run, cap
     st.files["bigfiles/review/c.mp4 "]["local"]["ignored"] = True
     assert run("unsync", "bigfiles/review") == 1
     err = capsys.readouterr().err
-    assert err == ("bigfiles/review/c.mp4  isn't being synced right now, so TVhome may not have what's"
+    assert err == ("\"bigfiles/review/c.mp4 \" isn't being synced right now, so TVhome may not have what's"
                    " on this computer. It has a character Syncthing's rules can't name, so it can't be"
                    " synced by itself: sync the directory it is in, then try again.\n")
     assert all((folder / f).exists() for f in ["bigfiles/review/b.mp4", "bigfiles/review/c.mp4 "])
