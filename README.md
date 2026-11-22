@@ -133,9 +133,9 @@ A file you put in `bigfiles/` starts going to TVhome within about a
 minute, with no command. A file over 10 MB that you add to `doc/`,
 `users/`, `entity/` or `ledger/` is moved by the box, within a couple of
 minutes, to the same path under `bigfiles/`, and a link is left where it
-was. Until it is moved, a file small enough to finish syncing can reach
-other computers, and is then removed from them. Only the computer where
-you added it moves it, and `tv status` says when it has.
+was. A file that finishes syncing before the box moves it reaches other
+computers, and is then removed from them. Only the computer where you
+added it moves it, and `tv status` says when it has.
 
 `tv status` reports documents first and big files after, so a long fetch
 doesn't make the documents look out of date. It also says when TVhome
@@ -156,9 +156,11 @@ Documents and big files don't sync while the box is stopped; the Mac app
 starts it when it opens and stops it when it quits, and opens at login
 only if you ask.
 
-While a big file is transferring to or from your computer, you can't run
-`tv unsync`. A second `tv sync` waits for the transfer that's running.
-Documents can arrive up to about a minute late.
+While a big file is transferring to or from your computer, or the box is
+reading the big files, `tv unsync` refuses and says why; run it again when
+`tv sync` shows the transfer is done. A `tv sync` run during a transfer
+returns at once, and its files start after that transfer ends. During a
+transfer, documents can arrive up to about a minute late.
 
 ## Development
 
