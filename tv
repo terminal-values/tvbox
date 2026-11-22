@@ -178,12 +178,13 @@ default_folder() {
 }
 
 # True if folder $1 holds only what Syncthing put there: its markers, and a
-# bigfiles/ holding only the big files' folder's own files.
+# bigfiles/ holding only the big files' folder's own files. A .DS_Store, which
+# the Finder makes in any directory it opens, counts as nothing in either.
 only_markers() {
     rest=$(ls -A "$1" | grep -vxE '\.stfolder|\.stignore|\.DS_Store')
     [ -z "$rest" ] && return 0
     [ "$rest" = bigfiles ] && [ -d "$1/bigfiles" ] && [ ! -L "$1/bigfiles" ] &&
-        [ -z "$(ls -A "$1/bigfiles" | grep -vxE '\.stfolder|\.stversions|\.stignore|\.stignore-bigfiles')" ]
+        [ -z "$(ls -A "$1/bigfiles" | grep -vxE '\.stfolder|\.stversions|\.stignore|\.stignore-bigfiles|\.DS_Store')" ]
 }
 
 quote() { printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"; }

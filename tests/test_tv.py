@@ -534,10 +534,14 @@ def big_files_folder_markers(folder):
     (folder / "bigfiles" / ".stignore-bigfiles").write_text("")
 
 
-def test_join_also_takes_back_a_folder_with_an_empty_bigfiles(box):
+@pytest.mark.parametrize("finder", [False, True])
+def test_join_also_takes_back_a_folder_with_an_empty_bigfiles(box, finder):
     box.runtimes("docker")
     folder = box.home / "terminalvalues"
     big_files_folder_markers(folder)
+    if finder:
+        # The Finder makes one in any directory a Mac user opens.
+        (folder / "bigfiles" / ".DS_Store").write_bytes(b"\0\0\0\1Bud1")
     r = box.tv("join", input=INVITE)
     assert r.returncode == 0, r.stdout + r.stderr
     assert "already has files in it" not in r.stdout + r.stderr
