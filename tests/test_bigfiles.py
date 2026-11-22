@@ -2536,3 +2536,47 @@ def test_list_and_doctor_take_no_lock(folder, state, st, run, capsys, argv):
         assert got.get("exit") == 0
     finally:
         os.close(fd)
+
+
+# --- unsync's arithmetic of lines ---------------------------------------------
+
+def test_relist_drops_each_targets_line_and_those_below_it():
+    lines = ["bigfiles/a.mov", "bigfiles/review", "bigfiles/review/x.mp4", "bigfiles/reviewer/y.mp4"]
+    assert bf.relist(lines, ["bigfiles/review"], set(), {}) == (
+        ["bigfiles/a.mov", "bigfiles/reviewer/y.mp4"], [])
+
+
+def test_relist_unfollows_a_directory_above_and_lists_what_else_is_under_it():
+    on_disk = {"bigfiles/review/b.mp4", "bigfiles/review/c.mp4", "bigfiles/other/z.mov"}
+    tree = {"bigfiles/review/b.mp4": 5, "bigfiles/review/d.mp4": 5, "bigfiles/other/e.mov": 5}
+    assert bf.relist(["bigfiles/other/z.mov", "bigfiles/review"], ["bigfiles/review/b.mp4"], on_disk, tree) == (
+        ["bigfiles/other/z.mov", "bigfiles/review/c.mp4", "bigfiles/review/d.mp4"], ["bigfiles/review"])
+
+
+def test_relist_of_nested_directories_lists_each_file_once():
+    on_disk = {"bigfiles/r/a.mov", "bigfiles/r/s/b.mov", "bigfiles/r/s/t/gone.mov", "bigfiles/r/s/t/c.mov"}
+    lines = ["bigfiles/r", "bigfiles/r/s", "bigfiles/keep.mov"]
+    assert bf.relist(lines, ["bigfiles/r/s/t/gone.mov"], on_disk, {"bigfiles/r/d.mov": 5}) == (
+        ["bigfiles/keep.mov", "bigfiles/r/a.mov", "bigfiles/r/d.mov", "bigfiles/r/s/b.mov", "bigfiles/r/s/t/c.mov"],
+        ["bigfiles/r", "bigfiles/r/s"])
+
+
+def test_relist_keeps_out_what_another_target_covers_and_what_a_line_already_covers():
+    on_disk = {"bigfiles/r/a.mov", "bigfiles/r/b/x.mov", "bigfiles/r/c/y.mov"}
+    lines = ["bigfiles/r", "bigfiles/r/c"]
+    assert bf.relist(lines, ["bigfiles/r/a.mov", "bigfiles/r/b"], on_disk, {}) == (
+        ["bigfiles/r/c"], ["bigfiles/r"])
+
+
+def test_relist_refuses_a_file_no_line_can_name():
+    with pytest.raises(bf.Unlistable) as e:
+        bf.relist(["bigfiles/review"], ["bigfiles/review/b.mp4"], {"bigfiles/review/b.mp4"},
+                  {"bigfiles/review/c.mp4 ": 5})
+    assert (e.value.rel, e.value.directory) == ("bigfiles/review/c.mp4 ", "bigfiles/review")
+
+
+def test_relist_changes_none_of_what_it_is_given():
+    lines, gone, on_disk, tree = ["bigfiles/review"], ["bigfiles/review/b.mp4"], {"bigfiles/review/c.mp4"}, {}
+    bf.relist(lines, gone, on_disk, tree)
+    assert (lines, gone, on_disk, tree) == (["bigfiles/review"], ["bigfiles/review/b.mp4"],
+                                            {"bigfiles/review/c.mp4"}, {})

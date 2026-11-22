@@ -935,34 +935,72 @@ def _unsync(folder, rules, api, args, targets):
             print(_cant_hold(f), file=sys.stderr)
             return 1
 
-    # 2. The lines without these paths: each path's own, those below it, and any
-    # directory above it, which gives way to a line for each other file under it,
-    # on disk or on TVhome, so that a fetch already under way keeps coming.
-    paths = [p for p in rules.paths if not any(_below(p, t) for t in gone)]
-    unfollowed = [p for p in paths if any(_below(t, p) for t in gone)]
-    paths = [p for p in paths if p not in unfollowed]
-    if unfollowed and tree is None:
+    # 2. The lines without these paths (relist says how), from what is on disk
+    # under each directory that stops being followed, and what TVhome has there.
+    holding = _holding(rules.paths, gone)
+    if holding and tree is None:
         tree = api.browse()
+    on_disk = {f for p in holding for f in files_on_disk(folder, p)}
+    try:
+        paths, unfollowed = relist(rules.paths, gone, on_disk, tree or {})
+    except Unlistable as e:
+        print("%s can't be listed on its own, so %s has to stay followed."
+              " Nothing was removed." % (e.rel, e.directory), file=sys.stderr)
+        return 1
+    return _remove(folder, rules, api, here, files, seen, paths, unfollowed)
+
+
+class Unlistable(ValueError):
+    """A file that would need a line of its own, under a directory that stops
+    being followed, and that no line can name."""
+
+    def __init__(self, rel, directory):
+        super().__init__(rel)
+        self.rel, self.directory = rel, directory
+
+
+def _holding(lines, gone):
+    """The lines that stop being followed when the paths in gone go: each
+    directory's above one of them, that isn't one of them or below one."""
+    return [p for p in lines if not any(_below(p, t) for t in gone) and any(_below(t, p) for t in gone)]
+
+
+def relist(lines, gone, on_disk, tree):
+    """The list without the paths in gone: without each one's own line and
+    those below it, and without any directory's line above it, which gives way
+    to a line for each other file under it, on disk (on_disk, the files there)
+    or on TVhome (tree), so that a fetch already under way keeps coming.
+    Returns (the new lines, the directories no longer followed); raises
+    Unlistable for a file that needs a line no line can be. Changes nothing
+    it is given."""
+    unfollowed = _holding(lines, gone)
+    paths = [p for p in lines if not any(_below(p, t) for t in gone) and p not in unfollowed]
     for p in unfollowed:
-        others = set(files_on_disk(folder, p)) | {f for f in tree if f.startswith(p + "/")}
+        others = {f for f in on_disk if _below(f, p)} | {f for f in tree if f.startswith(p + "/")}
         for f in sorted(others):
             if any(_below(f, t) for t in gone):
                 continue
             try:
                 to_line(f)
             except ValueError:
-                print("%s can't be listed on its own, so %s has to stay followed."
-                      " Nothing was removed." % (f, p), file=sys.stderr)
-                return 1
+                raise Unlistable(f, p)
             if not _covered(paths, f):
                 paths.append(f)
-    return _remove(folder, rules, api, here, files, seen, paths, unfollowed)
+    return paths, unfollowed
 
 
 def _remove(folder, rules, api, here, files, seen, paths, unfollowed):
     """Write the lines without the files, wait until Syncthing ignores them, and
     delete each one that hasn't changed since the check. However it ends, each
     file still on disk that this run didn't delete gets its line back."""
+    # A file is deleted only when all four of these hold:
+    #  1. TVhome has the whole file, at this box's version, after a scan of it
+    #     that was waited for: _unsync, step 1 (api.scan of every, then tvhome_has).
+    #  2. No line covers it: here, step 3, the save of the lines relist made.
+    #  3. Syncthing has said it ignores it (local.ignored): the wait in step 3.
+    #  4. Its size and modification time are as they were before that scan
+    #     (seen, noted in _unsync step 1): step 4, just before the delete.
+    # And _give_back, however this ends, never lists a file this run deleted.
     gone = [t for _, t in here]
     pending = list(dict.fromkeys(f for t in gone for f in files[t]))
     ignored, removed, changed = set(), set(), []
