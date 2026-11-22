@@ -146,6 +146,29 @@ def test_tidy_creates_the_file_and_drops_other_lines(folder, state, run):
     assert (folder / LIST).read_text() == "!/a.mov\n"
 
 
+def test_a_directory_line_replaces_the_lines_it_covers(folder, state):
+    rules(folder, "!/site/a.mp4\n!/other.mov\n!/site/sub/b.mp4\n!/sitemap.mov\n")
+    with bf.Rules(folder, state) as r:
+        assert r.add("bigfiles/site") is True
+        assert r.paths == ["bigfiles/other.mov", "bigfiles/sitemap.mov", "bigfiles/site"]
+        assert r.add("bigfiles/site/c.mp4") is False
+        r.save()
+    assert (folder / LIST).read_text() == "!/other.mov\n!/sitemap.mov\n!/site\n"
+
+
+def test_sync_of_a_directory_replaces_the_lines_below_it(folder, st, run):
+    st.tree = {"bigfiles/site/a.mp4": 5, "bigfiles/site/b.mp4": 5}
+    rules(folder, "!/site/a.mp4\n")
+    assert run("sync", "bigfiles/site") == 0
+    assert (folder / LIST).read_text() == "!/site\n"
+
+
+def test_tidy_drops_the_lines_a_directory_line_covers(folder, state, run):
+    rules(folder, "!/site/a.mp4\n!/other.mov\n!/site\n!/site/b.mp4\n")
+    assert run("tidy") == 0
+    assert (folder / LIST).read_text() == "!/other.mov\n!/site\n"
+
+
 def test_bad_usage_exits_2(run):
     assert run() == 2
     assert run("nonsense") == 2

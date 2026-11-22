@@ -184,11 +184,20 @@ class Rules:
         return _covered(self.paths, rel)
 
     def add(self, rel):
+        """Give rel a line, unless one covers it already. A directory's line
+        takes the place of the lines below it. Whether a line was added."""
         to_line(rel)  # refuses what can't be written
         if self.covers(rel):
             return False
+        self.paths = [p for p in self.paths if not _below(p, rel)]
         self.paths.append(rel)
         return True
+
+    def tidy(self):
+        """Keep no line that another covers."""
+        paths, self.paths = self.paths, []
+        for rel in paths:
+            self.add(rel)
 
     def remove(self, rel):
         if rel in self.paths:
@@ -1384,6 +1393,7 @@ def check_up():
 
 def tidy():
     with Rules(*_where()) as rules:
+        rules.tidy()
         rules.save()
     return 0
 
