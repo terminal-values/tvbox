@@ -946,13 +946,15 @@ def check_up():
                 links.append(rel)
     # A conflict copy is kept on the machine that had the older file, so one
     # on TVhome is known here only from Syncthing.
-    conflicts = {rel for rel in tree if ".sync-conflict-" in os.path.basename(rel)}
-    never = []
+    elsewhere = {rel for rel in tree if ".sync-conflict-" in os.path.basename(rel)}
+    conflicts, never = set(), []
     for rel, path in _walk(folder, ["bigfiles"]):
         if ".sync-conflict-" in os.path.basename(rel):
             conflicts.add(rel)
         if never_syncs(rel) and os.path.basename(rel).lower() != ".ds_store":
             never.append(rel)
+    elsewhere -= conflicts
+    conflicts |= elsewhere
     over, links, conflicts, never = sorted(over), sorted(links), sorted(conflicts), sorted(never)
     with Rules(folder, state) as rules:
         dropped = len(rules.dropped)
@@ -977,6 +979,8 @@ def check_up():
     elif conflicts:
         said.append("%d conflict copies in bigfiles/; the first is %s. "
                     "Delete the ones that aren't wanted." % (len(conflicts), conflicts[0]))
+    if elsewhere:
+        said[-1] += " Fetch one that isn't on this computer with tv sync before deleting it."
     if never:
         said.append("%s will never sync: TV keeps names like that out of Syncthing." % _first(never))
     if dropped == 1:

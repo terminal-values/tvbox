@@ -1367,7 +1367,22 @@ def test_checkup_counts_a_conflict_copy_only_tvhome_has(folder, st, checkup):
     sparse(folder / "bigfiles/a.sync-conflict-20260102-000000-ABC.mov", 5)
     assert checkup()["message"] == ("2 conflict copies in bigfiles/; the first is "
                                     "bigfiles/a.sync-conflict-20260102-000000-ABC.mov. "
-                                    "Delete the ones that aren't wanted.")
+                                    "Delete the ones that aren't wanted. "
+                                    "Fetch one that isn't on this computer with tv sync before deleting it.")
+
+
+def test_checkup_one_conflict_copy_only_tvhome_has(st, checkup):
+    st.tree = {"bigfiles/b.sync-conflict-1.mov": 5}
+    assert checkup()["message"] == ("1 conflict copy in bigfiles/: bigfiles/b.sync-conflict-1.mov. "
+                                    "Delete it, or the file it copies, whichever isn't wanted. "
+                                    "Fetch one that isn't on this computer with tv sync before deleting it.")
+
+
+def test_checkup_counts_a_conflict_copy_here_and_on_tvhome_once(folder, st, checkup):
+    st.tree = {"bigfiles/b.sync-conflict-1.mov": 5}
+    sparse(folder / "bigfiles/b.sync-conflict-1.mov", 5)
+    assert checkup()["message"] == ("1 conflict copy in bigfiles/: bigfiles/b.sync-conflict-1.mov. "
+                                    "Delete it, or the file it copies, whichever isn't wanted.")
 
 
 def test_checkup_one_conflict_copy(folder, checkup):
