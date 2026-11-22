@@ -107,6 +107,9 @@ member_id=$(api member GET system/status | jq -r .myID)
 printf "TVHOME_SYNCTHING_ID='%s'\n" "$hub_id" > "$TVBOX_ENV"
 for n in hub member; do
     o=$(other "$n"); eval "oid=\$${o}_id"
+    # As the box has it: no limit on how many folders work at once.
+    api "$n" PATCH config/options -f -o /dev/null -d '{"maxFolderConcurrency": -1}' ||
+        fail "$n doesn't take maxFolderConcurrency"
     api "$n" POST config/devices -f -o /dev/null \
         -d "{\"deviceID\":\"$oid\",\"name\":\"$o\",\"addresses\":[\"tcp://127.0.0.1:$(sport "$o")\"]}" ||
         fail "$n doesn't take $o's device"
@@ -117,6 +120,21 @@ for n in hub member; do
             -d "{\"id\":\"$f\",\"path\":\"$(dir "$n" $f)\",\"fsWatcherEnabled\":false,\"rescanIntervalS\":3600,\"ignorePerms\":true$extra,\"devices\":[{\"deviceID\":\"$oid\"}]}" ||
             fail "$n doesn't take the folder $f"
     done
+done
+# Syncthing passes over a setting it doesn't know: read each one back.
+for n in hub member; do
+    got=$(api "$n" GET "config/folders/$B" | jq -r .pullerMaxPendingKiB)
+    if [ "$got" = 2048 ]; then
+        ok "$n's big files' folder has pullerMaxPendingKiB 2048"
+    else
+        fail "$n's big files' folder has pullerMaxPendingKiB '$got', not 2048"
+    fi
+    got=$(api "$n" GET config/options | jq -r .maxFolderConcurrency)
+    if [ "$got" = -1 ]; then
+        ok "$n has maxFolderConcurrency -1"
+    else
+        fail "$n has maxFolderConcurrency '$got', not -1"
+    fi
 done
 
 field() { # field NAME FOLDER JQ: from NAME's db/status of FOLDER
@@ -158,6 +176,7 @@ big() { # big PATH [BYTES]: a file of random bytes
     mkdir -p "$(dirname "$1")"; head -c "${2:-3000000}" /dev/urandom > "$1"
 }
 bf() { tvbox-bigfiles "$@"; }
+num() { case $1 in ""|*[!0-9]*) return 1 ;; esac; }  # whether $1 is a whole number
 LIST=$MEM/bigfiles/.stignore-bigfiles
 lines() { cat "$LIST"; }
 has_line() { grep -qxF -- "$1" "$LIST"; }
@@ -313,6 +332,10 @@ scan hub $D
 crossed=no; arrives doc/while-stopped.md 60 && crossed=yes
 docs_now=$(field member $D '"\(.state)\(.error)"')
 still=$(field member $B .state)
+doctor=$(bf doctor | jq -r '"\(.fix) \(.message)"')
+said=$(bf sync bigfiles/broll/other.mov 2>&1); s=$?
+listed=no; [ -e "$LIST" ] && listed=yes
+fetched=no; [ -e "$MEM/bigfiles/broll/other.mov" ] && fetched=yes
 bf tidy
 scan member $B
 i=0; until [ "$(field member $B .state)" = idle ] || [ $i -gt 40 ]; do i=$((i + 1)); sleep 0.5; done
@@ -322,6 +345,17 @@ case $stopped in
                  ok "10. without the list the big files' folder is in error ($stopped); the documents' folder stays idle and syncs a new document"
              else
                  fail "10. without the list the documents' folder was '$docs_then', then '$docs_now'; a new document crossed: $crossed; the big files' folder meanwhile: $still"
+             fi
+             case $doctor in
+                 "start-box The big files' folder has stopped: "*)
+                     ok "10. while the big files' folder has stopped, doctor says so first" ;;
+                 *) fail "10. while the big files' folder has stopped, doctor said: $doctor" ;;
+             esac
+             want="The big files' folder has stopped with an error, so nothing can be fetched. tv doctor says what is wrong."
+             if [ $s = 1 ] && [ "$said" = "$want" ] && [ $listed = no ] && [ $fetched = no ]; then
+                 ok "10. while the big files' folder has stopped, sync of a file exits 1, says why and changes nothing"
+             else
+                 fail "10. while the big files' folder has stopped, sync exit $s; the list made again: $listed; fetched: $fetched; it said: $said"
              fi
              if [ "$back" = idle ]; then
                  ok "10. tidy and a scan bring the big files' folder back"
@@ -449,8 +483,9 @@ api member PATCH config/options -f -o /dev/null -d '{"maxRecvKbps": 300, "limitB
     fail "17. the member doesn't take a limit on receiving"
 big "$HUB/$X" $XSIZE
 scan hub $B
-i=0; until [ "$(api member GET "db/file?folder=$B&file=${X#bigfiles/}" | jq -r .global.size 2>/dev/null)" = $XSIZE ] ||
-           [ $i -gt 60 ]; do i=$((i + 1)); sleep 0.5; done
+indexed() { [ "$(api member GET "db/file?folder=$B&file=${X#bigfiles/}" | jq -r .global.size 2>/dev/null)" = $XSIZE ]; }
+i=0; until indexed || [ $i -gt 60 ]; do i=$((i + 1)); sleep 0.5; done
+indexed || fail "17. the big file wasn't in the member's index after 30 seconds"
 bf sync "$X" >/dev/null
 began=$(date +%s)
 xstate() { bf list --json | jq -r --arg p "$X" '.files[] | select(.path == $p) | "\(.state) \(.percent)"'; }
@@ -534,7 +569,7 @@ fi
 if running "18. documents during a transfer"; then
     echo "from the hub" > "$HUB/doc/during-hub.md"
     echo "from the member" > "$MEM/doc/during-member.md"
-    t0=$(date +%s)
+    t0=$(date +%s) made=$(xstate)
     scan hub $D; scan member $D
     to_member= to_hub= while_member= while_hub=
     while [ $(($(date +%s) - t0)) -lt 150 ] && { [ -z "$to_member" ] || [ -z "$to_hub" ]; }; do
@@ -547,12 +582,16 @@ if running "18. documents during a transfer"; then
             to_hub=$(($(date +%s) - t0)) while_hub=$(xstate)
         fi
     done
-    echo "   18: the transfer began $((t0 - began))s before the documents; the hub's reached the member after ${to_member:-?}s (the big file then: ${while_member:-?}), the member's the hub after ${to_hub:-?}s (${while_hub:-?})"
-    case "$while_member/$while_hub" in
-        fetching*/fetching*)
-            ok "18. documents cross both ways during a transfer: to the member in ${to_member}s, to the hub in ${to_hub}s" ;;
-        *) fail "18. during a transfer the hub's document reached the member: ${to_member:-not in 150s} (big file: ${while_member:-}); the member's the hub: ${to_hub:-not in 150s} (big file: ${while_hub:-})" ;;
-    esac
+    echo "   18: the transfer began $((t0 - began))s before the documents, made at ($made); the hub's reached the member after ${to_member:-?}s (the big file then: ${while_member:-?}), the member's the hub after ${to_hub:-?}s (${while_hub:-?})"
+    # Each arrived while the big file was fetching, and further on than when
+    # the documents were made: a stalled transfer is fetching too.
+    p0=${made#fetching } pm=${while_member#fetching } ph=${while_hub#fetching }
+    if [ "${made%% *}/${while_member%% *}/${while_hub%% *}" = fetching/fetching/fetching ] &&
+       num "$p0" && num "$pm" && num "$ph" && [ "$pm" -gt "$p0" ] && [ "$ph" -gt "$p0" ]; then
+        ok "18. documents cross both ways during a transfer that is moving: made at ${p0}%, to the member in ${to_member}s (${pm}%), to the hub in ${to_hub}s (${ph}%)"
+    else
+        fail "18. during a transfer (at ${made:-?} when the documents were made) the hub's document reached the member: ${to_member:-not in 150s} (big file: ${while_member:-}); the member's the hub: ${to_hub:-not in 150s} (big file: ${while_hub:-})"
+    fi
 fi
 echo "   17-18: the big file is $(xstate), $(($(date +%s) - began))s after it began"
 api member PATCH config/options -f -o /dev/null -d '{"maxRecvKbps": 0, "limitBandwidthInLan": false}' ||
@@ -576,10 +615,17 @@ api hub GET "config/folders/$B" > "$W/big-folder.json"
 jq --arg id "$member_id" '.devices |= map(select(.deviceID != $id))' "$W/big-folder.json" |
     api hub PUT "config/folders/$B" -f -o /dev/null -H 'Content-Type: application/json' -d @- ||
     fail "20. the hub doesn't take its big files' folder unshared"
-i=0; until [ "$(api member GET "db/completion?folder=$B&device=$hub_id" | jq -r .remoteState)" = notSharing ] ||
-           [ $i -gt 60 ]; do i=$((i + 1)); sleep 0.5; done
+remote() { api member GET "db/completion?folder=$B&device=$hub_id" | jq -r .remoteState; }
+i=0; until [ "$(remote)" = notSharing ] || [ $i -gt 60 ]; do i=$((i + 1)); sleep 0.5; done
+r=$(remote); [ "$r" = notSharing ] || fail "20. the member never saw the hub stop sharing big files: $r"
 said=$(bf list 2>&1); s=$?
 doctor=$(bf doctor | jq -r '"\(.status): \(.message)"')
+# A big file made in doc/ isn't swept while the hub doesn't take big files.
+U=doc/unshared.bin
+big "$MEM/$U" 2000000
+bf pass
+unswept=no
+[ -f "$MEM/$U" ] && [ ! -L "$MEM/$U" ] && [ ! -e "$MEM/bigfiles/$U" ] && ! has_line "!/$U" && unswept=yes
 echo "written while big files aren't shared" > "$HUB/doc/unshared.md"
 settle "with big files unshared (20)" $D
 if [ $s = 0 ] && [ "$said" = "TVhome hasn't shared big files with this box yet." ]; then
@@ -597,8 +643,26 @@ if cmp -s "$HUB/doc/unshared.md" "$MEM/doc/unshared.md"; then
 else
     fail "20. with big files unshared, the new document didn't arrive: $(view member $D)"
 fi
+if [ $unswept = yes ]; then
+    ok "20. with big files unshared, pass leaves a big file in doc/ where it is"
+else
+    fail "20. with big files unshared, pass moved $U: a symlink: $([ -L "$MEM/$U" ] && echo yes || echo no); lines: $(lines | tr '\n' ' ')"
+fi
 api hub PUT "config/folders/$B" -f -o /dev/null -H 'Content-Type: application/json' -d @"$W/big-folder.json" ||
     fail "20. the hub doesn't take its big files' folder shared again"
+i=0; until [ "$(remote)" = valid ] || [ $i -gt 60 ]; do i=$((i + 1)); sleep 0.5; done
+r=$(remote); [ "$r" = valid ] || fail "20. the member never saw the hub share big files again: $r"
+# Once the two have settled, so the pass runs on a member that has caught
+# up with the hub. A pass run straight after the first "valid" once swept
+# nothing, which in the box the next pass would make up.
 settle "with big files shared again (20)"
+r=$(remote) t=$(date +%s); said=$(bf pass 2>&1); s=$? took=$(($(date +%s) - t))
+settle "after the sweep (20)"
+if [ -L "$MEM/$U" ] && [ "$(readlink "$MEM/$U")" = ../bigfiles/$U ] && has_line "!/$U" &&
+   cmp -s "$MEM/bigfiles/$U" "$HUB/bigfiles/$U" && [ -L "$HUB/$U" ]; then
+    ok "20. with big files shared again, pass sweeps it, and the hub has it under bigfiles/"
+else
+    fail "20. with big files shared again (seen as $r), pass exit $s after ${took}s said '$said'; the member's $U is a symlink: $([ -L "$MEM/$U" ] && echo yes || echo no); lines: $(lines | tr '\n' ' '); the hub has: $(cd "$HUB" && find doc/unshared.bin bigfiles/doc 2>/dev/null | tr '\n' ' ')"
+fi
 
 exit "$fails"
