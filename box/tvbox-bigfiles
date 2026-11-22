@@ -44,6 +44,7 @@ BIG = "terminalvalues-bigfiles"    # the big files' Syncthing folder: its bigfil
 MARKERS = {".stfolder", ".stversions", ".stignore", FILE}
 TIMEOUT = 10
 SCAN_LIMIT = 2  # seconds: the big files' folder doesn't answer while it transfers
+READING = ("scanning", "scan-waiting")  # the folder's states while it reads what's on disk
 BIG_BYTES = 10485760  # a file over 10 MiB is big
 MAX_PAGES = 1000
 SPECIAL = "\\*?[]{}"
@@ -185,8 +186,15 @@ class Rules:
         if rel in self.paths:
             self.paths.remove(rel)
 
+    def _text(self):
+        return "".join(to_line(p) + "\n" for p in self.paths)
+
+    def unsaved(self):
+        """Whether save would change the file."""
+        return self._text() != self._saved
+
     def save(self):
-        text = "".join(to_line(p) + "\n" for p in self.paths)
+        text = self._text()
         if text == self._saved:
             return False
         os.makedirs(os.path.dirname(self.path), exist_ok=True)
@@ -292,11 +300,17 @@ class Syncthing:
     def file(self, rel):
         return self._call("db/file", missing=True, folder=BIG, file=inner(rel))
 
+    def state(self):
+        """What the big files' folder is doing, as db/status says: idle, syncing,
+        scanning, error and so on; "" if it doesn't say."""
+        answer = self._call("db/status", folder=BIG)
+        state = answer.get("state") if isinstance(answer, dict) else None
+        return state if isinstance(state, str) else ""
+
     def busy(self):
         """Whether the big files' folder is doing anything but waiting. Busy, it
         answers no scan request until what it is doing ends."""
-        answer = self._call("db/status", folder=BIG)
-        return not (isinstance(answer, dict) and answer.get("state") == "idle")
+        return self.state() != "idle"
 
     def _paged(self, path, entries, **query):
         """All entries, page by page, until a page has none. First copy of a name wins."""
@@ -367,7 +381,9 @@ def state_of(folder, rules, remote_need, rel, size):
             done = min(getattr(st, "st_blocks", 0) * 512, size)
         except OSError:
             done = 0
-        return "fetching", (done * 100 // size if size else 0)
+        # Where the filesystem keeps no partial file sparse, it takes up the
+        # whole size at once: only a whole file is 100%.
+        return "fetching", (min(done * 100 // size, 99) if size else 0)
     return "absent", 0
 
 
@@ -457,14 +473,20 @@ def resolve(folder, rel):
     return path
 
 
+def _cant_hold(rel):
+    return ("%s has a name the list of big files can't hold, so it can't be removed from this"
+            " computer. Rename it on a computer that has it, then try again." % rel)
+
+
 def _refused(arg, e, act):
     """Why arg, which resolve refused with e, can't be fetched or removed (act)."""
     if isinstance(e, Own):
         return "%s is one of the big files' folder's own files." % arg
     if isinstance(e, Unnameable):
-        return ("%s has a character Syncthing's rules can't name, so it can't be %s by itself. "
-                "%s the directory it is in." % (arg, {"fetch": "fetched", "remove": "removed"}[act],
-                                                act.capitalize()))
+        if act == "remove":
+            return _cant_hold(arg)
+        return ("%s has a character Syncthing's rules can't name, so it can't be fetched by itself."
+                " Fetch the directory it is in." % arg)
     return "%s isn't in bigfiles/, so there is nothing to %s." % (arg, act)
 
 
@@ -491,13 +513,22 @@ def sync(args):
             return 2
     named = sorted(f for f in tree if any(f == t or f.startswith(t + "/") for t in targets))
     remote_need = api.remote_need() if named else set()
-    later = False  # whether the fetch waits for a transfer already running
+    waits = None  # what the fetch waits for, if anything
     with Rules(folder, state) as rules:
         changed = [rules.add(rel) for rel in targets]
-        if rules.save() or any(changed):
-            # Asked before the scan: after it, the transfer may be this one.
-            later = api.busy()
-            later = not api.scan() or later
+        if rules.unsaved():
+            # Asked before the save, so that if Syncthing doesn't answer nothing
+            # has changed; and before the scan, after which the transfer
+            # running may be this one.
+            doing = api.state()
+            rules.save()
+            answered = api.scan()
+            if doing == "error":
+                waits = None  # tv doctor tells of that
+            elif doing in READING:
+                waits = "It starts once the box has finished reading the big files."
+            elif doing != "idle" or not answered:
+                waits = "It starts after the transfer that's running now."
         fetching = [f for f in named
                     if state_of(folder, rules, remote_need, f, tree[f])[0] not in ("here", "sending")]
     if not fetching:
@@ -506,8 +537,8 @@ def sync(args):
     total = sum(tree[f] for f in fetching)
     print("Fetching %d file%s, %s. tv sync shows progress."
           % (len(fetching), "" if len(fetching) == 1 else "s", human(total)))
-    if later:
-        print("It starts after the transfer that's running now.")
+    if waits:
+        print(waits)
     return _wait_for(folder, state, api, fetching, tree) if wait else 0
 
 
@@ -677,7 +708,8 @@ def unsync(args):
             targets.append(resolve(folder, arg.rstrip("/")))
         except ValueError as e:
             print(_refused(arg, e, "remove"), file=sys.stderr)
-            return 2
+            # A name the list can't hold may well be a big file here: refused.
+            return 1 if isinstance(e, Unnameable) else 2
         parts = targets[-1].split("/")
         if any(os.path.islink(os.path.join(folder, *parts[:i])) for i in range(1, len(parts) + 1)):
             # What's past a link isn't in bigfiles/, and deleting there is a
@@ -686,10 +718,33 @@ def unsync(args):
                   file=sys.stderr)
             return 2
     api = Syncthing()
+    # Asked before the lock too, which a pass may hold for a while.
+    if _busy_refusal(api):
+        return 1
     # The lock is held throughout: nothing may add a line for these files
     # between their lines' removal and their deletion.
     with Rules(folder, state) as rules:
         return _unsync(folder, rules, api, args, targets)
+
+
+def _busy_refusal(api):
+    """If the big files' folder isn't idle, say why nothing can be removed, and
+    whether that was so. Busy, it doesn't answer the scan the check needs until
+    it is done, which for a transfer may be hours."""
+    doing = api.state()
+    if doing == "idle":
+        return False
+    if doing == "error":
+        said = ("The big files' folder has stopped with an error, so nothing can be removed."
+                " tv doctor says what is wrong.")
+    elif doing in READING:
+        said = ("The box is reading the big files just now, so nothing can be removed for a moment."
+                " Try again shortly.")
+    else:
+        said = ("A big file is being transferred, so nothing can be removed just now."
+                " tv sync shows when it's done.")
+    print(said, file=sys.stderr)
+    return True
 
 
 def _relist(rules, rel):
@@ -711,11 +766,7 @@ def _seen(path):
 def _unsync(folder, rules, api, args, targets):
     """The check, which changes no line except to list again a file Syncthing
     is ignoring, and refuses; then the removal."""
-    # Busy, the folder doesn't answer the scan the check needs until the
-    # transfer ends, which may be hours.
-    if api.busy():
-        print("A big file is being transferred, so nothing can be removed just now."
-              " tv sync shows when it's done.", file=sys.stderr)
+    if _busy_refusal(api):  # again: it may have started while this waited for the lock
         return 1
     files = {t: files_on_disk(folder, t) for t in targets}
 
@@ -777,6 +828,15 @@ def _unsync(folder, rules, api, args, targets):
         return 0
     gone = [t for _, t in here]
 
+    # A file removed has its line given back if it is kept, which no line can
+    # be for such a name: it would stay here, synced no more.
+    for f in dict.fromkeys(f for t in gone for f in files[t]):
+        try:
+            to_line(f)
+        except ValueError:
+            print(_cant_hold(f), file=sys.stderr)
+            return 1
+
     # 2. The lines without these paths: each path's own, those below it, and any
     # directory above it, which gives way to a line for each other file under it,
     # on disk or on TVhome, so that a fetch already under way keeps coming.
@@ -814,8 +874,8 @@ def _remove(folder, rules, api, here, files, seen, paths, unfollowed):
     try:
         # 3. Save, scan, and wait until Syncthing ignores every file.
         rules.paths = paths
+        unlisted = True  # before the save, which an interrupt may cut short once it's written
         rules.save()
-        unlisted = True
         api.scan()
         for p in unfollowed:
             print("%s is no longer followed: new files there won't arrive by themselves." % p)
@@ -888,10 +948,14 @@ def _give_back(folder, rules, api, pending, removed, failed):
         _relist(rules, f)
     try:
         rules.save()
-        api.scan()
     except Exception:
         if not failed:
             raise
+        return
+    try:
+        api.scan()  # only to hurry Syncthing: the lines are saved, which is what counts
+    except Exception:
+        pass
 
 
 INTERVAL = 60  # seconds between passes, for watch
