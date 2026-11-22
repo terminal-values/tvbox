@@ -37,20 +37,45 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-NOT_SHARED = "TVhome hasn't shared big files with this box yet."
-NOT_CONNECTED = "Not connected to TVhome just now; this is what it had when last connected."
-FILE = ".stignore-bigfiles"
+# Every constant of the program. Where a comment names a TVBOX_ variable,
+# that variable, when set, takes the constant's place; the tests set them.
+
+# Where things are.
+INSIDE = "/home/tv/terminalvalues"   # TVBOX_INSIDE: the TVhome Folder
+STATE = "/state"                     # TVBOX_STATE: the box's own storage
+API = "http://127.0.0.1:8384"        # TVBOX_API: Syncthing's REST API
+ST_HOME = "/state/syncthing"         # TVBOX_ST: Syncthing's home, holding config.xml
+TVHOME_ENV = "/state/tvhome.env"     # TVBOX_ENV: holds TVHOME_SYNCTHING_ID
+STIGNORE = "/etc/tvbox/stignore"     # TVBOX_STIGNORE: the box's rules, for what never syncs
+STIGNORE_BIG = "/etc/tvbox/stignore-bigfiles"  # TVBOX_STIGNORE_BIG: TV's bigfiles/.stignore
+
+# Syncthing's folders, and the list.
 DOCS = "terminalvalues"            # the documents' Syncthing folder: the TVhome Folder
 BIG = "terminalvalues-bigfiles"    # the big files' Syncthing folder: its bigfiles/
+FILE = ".stignore-bigfiles"        # the list, in bigfiles/
 # The big files' folder's own files, at its root: never a big file.
 MARKERS = {".stfolder", ".stversions", ".stignore", FILE}
-TIMEOUT = 10
-SCAN_LIMIT = 2  # seconds: the big files' folder doesn't answer while it transfers
+SYNCTHING_OWN = {".stfolder", ".stversions"}  # Syncthing's, at any depth: never given a line
+SPECIAL = "\\*?[]{}"  # what a line escapes
+TEMP = re.compile(r"^(?:\.syncthing\.|~syncthing~)(.+)\.tmp$")  # Syncthing's, not a member's
 READING = ("scanning", "scan-waiting")  # the folder's states while it reads what's on disk
-BIG_BYTES = 10485760  # a file over 10 MiB is big
+
+# Sizes, places and times.
+BIG_BYTES = 10485760  # TVBOX_BIG_BYTES: a file over 10 MiB is big
+SETTLE = 60  # TVBOX_SETTLE: seconds a file is left unchanged before it is swept
+WAIT = 60    # TVBOX_WAIT: seconds unsync waits for Syncthing to let go of a file
+SWEPT = ("doc", "users", "entity", "ledger")  # the document directories
+DOC_DIRS = SWEPT + ("site", "www")  # where a big file is out of place
+TIMEOUT = 10     # seconds for an answer from Syncthing
+SCAN_LIMIT = 2   # seconds: the big files' folder doesn't answer while it transfers
+POLL = 2         # seconds between looks, for sync --wait and unsync
+INTERVAL = 60    # seconds between passes, for watch
 MAX_PAGES = 1000
-SPECIAL = "\\*?[]{}"
-POLL = 2  # seconds between looks, for sync --wait
+
+# What's said.
+NOT_SHARED = "TVhome hasn't shared big files with this box yet."
+NOT_CONNECTED = "Not connected to TVhome just now; this is what it had when last connected."
+NOT_ANSWERING = "The box's Syncthing isn't answering yet. Try again in a minute."
 
 
 def escape(rel):
@@ -222,8 +247,8 @@ class Rules:
 
 
 def _where():
-    inside = os.environ.get("TVBOX_INSIDE", "/home/tv/terminalvalues")
-    state = os.environ.get("TVBOX_STATE", "/state")
+    inside = os.environ.get("TVBOX_INSIDE", INSIDE)
+    state = os.environ.get("TVBOX_STATE", STATE)
     return inside, state
 
 
@@ -244,9 +269,9 @@ class Syncthing:
     """Syncthing's REST API, as the box's own Syncthing serves it."""
 
     def __init__(self):
-        self.base = os.environ.get("TVBOX_API", "http://127.0.0.1:8384").rstrip("/")
-        self.st_dir = os.environ.get("TVBOX_ST", "/state/syncthing")
-        self.env_file = os.environ.get("TVBOX_ENV", "/state/tvhome.env")
+        self.base = os.environ.get("TVBOX_API", API).rstrip("/")
+        self.st_dir = os.environ.get("TVBOX_ST", ST_HOME)
+        self.env_file = os.environ.get("TVBOX_ENV", TVHOME_ENV)
         self._key = None
         # Never through a proxy: the box sets all_proxy, and this is a local call.
         self._opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -436,8 +461,8 @@ def list_files(as_json):
     rules = Rules(folder, state).read()  # no lock: an unsync holds it for a while
     files = []
     for rel in sorted(tree):
-        st, pct = state_of(folder, rules, remote_need, rel, tree[rel])
-        files.append({"path": rel, "size": tree[rel], "state": st, "percent": pct})
+        kind, pct = state_of(folder, rules, remote_need, rel, tree[rel])
+        files.append({"path": rel, "size": tree[rel], "state": kind, "percent": pct})
     followed = sorted(p for p in rules.paths if any(rel.startswith(p + "/") for rel in tree))
     if as_json:
         print(json.dumps({"shared": True, "connected": connected, "files": files, "followed": followed}))
@@ -638,9 +663,6 @@ def _wait_for(folder, state, api, fetching, tree):
     return 0
 
 
-TEMP = re.compile(r"^(?:\.syncthing\.|~syncthing~)(.+)\.tmp$")  # Syncthing's, not a member's
-
-
 def _regular(path):
     try:
         return stat.S_ISREG(os.lstat(path).st_mode)
@@ -672,7 +694,7 @@ def _never_names(path):
 def never_syncs(rel):
     """Whether some part of rel is a name the box's rules ignore everywhere, such
     as .DS_Store: Syncthing never carries it, whatever the lines say."""
-    names = _never_names(os.environ.get("TVBOX_STIGNORE", "/etc/tvbox/stignore"))
+    names = _never_names(os.environ.get("TVBOX_STIGNORE", STIGNORE))
     return any((part.lower() if icase else part) == name
                for part in rel.split("/") for name, icase in names)
 
@@ -759,10 +781,7 @@ def _prune(folder, rules, rel, left=None):
 
 
 def _wait():
-    try:
-        return float(os.environ.get("TVBOX_WAIT", "60"))
-    except ValueError:
-        return 60.0
+    return _env_number("TVBOX_WAIT", WAIT)
 
 
 def unsync(args):
@@ -1052,11 +1071,6 @@ def _give_back(folder, rules, api, pending, removed, failed):
         pass
 
 
-INTERVAL = 60  # seconds between passes, for watch
-SYNCTHING_OWN = {".stfolder", ".stversions"}
-SWEPT = ("doc", "users", "entity", "ledger")  # the document directories
-
-
 def _env_number(name, default):
     try:
         return float(os.environ.get(name, default))
@@ -1155,7 +1169,7 @@ def _move_out(folder, rules, rel, target, st):
     return True
 
 
-def sweep(rules, st):
+def sweep(rules, api):
     """Move each big file a member has put in a document directory to the same
     path under bigfiles/, leaving a relative symlink in its place. Only files
     this box made: another box's file is that box's to move. The (from, to)
@@ -1163,7 +1177,7 @@ def sweep(rules, st):
     folder, state = _where()
     filecmp.clear_cache()  # it keeps every comparison, and the watcher runs for as long as the box
     big = _env_number("TVBOX_BIG_BYTES", BIG_BYTES)
-    settle = _env_number("TVBOX_SETTLE", 60)
+    settle = _env_number("TVBOX_SETTLE", SETTLE)
     moved, stuck, me = [], [], None
     for rel, info in list(_candidates(folder, big, settle)):
         target = "bigfiles/" + rel
@@ -1173,8 +1187,8 @@ def sweep(rules, st):
             continue  # a name the list can't hold
         try:
             if me is None:
-                me = st.my_short_id()
-            if not _made_here(st.document(rel), me):
+                me = api.my_short_id()
+            if not _made_here(api.document(rel), me):
                 continue
             if not _move_out(folder, rules, rel, target, info):
                 stuck.append(rel)
@@ -1244,9 +1258,6 @@ def watch(passes=None):
         done += 1
 
 
-DOC_DIRS = SWEPT + ("site", "www")  # where a big file is out of place
-
-
 def _walk(folder, tops):
     """(rel, full) of each non-directory under the named directories, never
     through a symlinked directory."""
@@ -1279,7 +1290,7 @@ def _same_rules(folder):
     """Whether bigfiles/.stignore is the box's own, byte for byte. A missing one
     is changed; with no copy of the box's own to compare, nothing is."""
     try:
-        with open(os.environ.get("TVBOX_STIGNORE_BIG", "/etc/tvbox/stignore-bigfiles"), "rb") as f:
+        with open(os.environ.get("TVBOX_STIGNORE_BIG", STIGNORE_BIG), "rb") as f:
             ours = f.read()
     except OSError:
         return True
@@ -1404,9 +1415,6 @@ def tidy():
         rules.tidy()
         rules.save()
     return 0
-
-
-NOT_ANSWERING = "The box's Syncthing isn't answering yet. Try again in a minute."
 
 
 def main(argv):
