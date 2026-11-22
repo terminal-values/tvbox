@@ -799,6 +799,11 @@ def unsync(args):
             print("%s goes through a link, so there is nothing of bigfiles/ to remove there." % arg,
                   file=sys.stderr)
             return 2
+        if never_syncs(targets[-1]):
+            # Nothing of it is on TVhome, and its directory would stop being followed.
+            print("%s is a file TV never syncs, so there is nothing of it on TVhome to keep." % arg,
+                  file=sys.stderr)
+            return 2
     api = Syncthing()
     # Asked before the lock too, which a pass may hold for a while.
     if _busy_refusal(api):

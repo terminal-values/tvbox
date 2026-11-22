@@ -2541,3 +2541,14 @@ def test_unsync_while_the_box_is_still_reading_the_file_changes_nothing(folder, 
     assert (folder / "bigfiles/broll/a.mov").exists()
     assert (folder / LIST).read_text() == "!/gone.mov\n!/broll/a.mov\n"
     assert asked_to_scan(st) == ["/rest/db/scan?folder=terminalvalues-bigfiles&sub=broll%2Fa.mov"]
+
+
+@pytest.mark.parametrize("rel", ["bigfiles/review/.DS_Store", "bigfiles/review/CLAUDE.md",
+                                 "bigfiles/review/.claude/notes.mov"])
+def test_unsync_refuses_a_file_tv_never_syncs(folder, st, run, capsys, rel):
+    put(folder, "bigfiles/review/b.mp4"); put(folder, rel)
+    rules(folder, "!/review\n"); st.held("bigfiles/review/b.mp4")
+    assert run("unsync", rel) == 2
+    assert capsys.readouterr().err == "%s is a file TV never syncs, so there is nothing of it on TVhome to keep.\n" % rel
+    assert (folder / LIST).read_text() == "!/review\n"
+    assert (folder / rel).exists() and st.requests == []
