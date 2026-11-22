@@ -199,10 +199,6 @@ class Rules:
         for rel in paths:
             self.add(rel)
 
-    def remove(self, rel):
-        if rel in self.paths:
-            self.paths.remove(rel)
-
     def _text(self):
         return "".join(to_line(p) + "\n" for p in self.paths)
 
@@ -336,11 +332,6 @@ class Syncthing:
         return sorted((outer(e["path"]), str(e.get("error", ""))) for e in found or []
                       if isinstance(e, dict) and isinstance(e.get("path"), str))
 
-    def busy(self):
-        """Whether the big files' folder is doing anything but waiting. Busy, it
-        answers no scan request until what it is doing ends."""
-        return self.state() != "idle"
-
     def _paged(self, path, entries, **query):
         """All entries, page by page, until a page has none. First copy of a name wins."""
         got = {}
@@ -351,11 +342,6 @@ class Syncthing:
             for x in items:
                 got.setdefault(outer(x["name"]), int(x.get("size", 0)))
         raise Unreachable("%s: more than %d pages" % (path, MAX_PAGES))
-
-    def need(self):
-        def entries(a):
-            return [x for k in ("progress", "queued", "rest") for x in a.get(k) or []]
-        return list(self._paged("db/need", entries).items())
 
     def remote_need(self):
         return set(self._paged("db/remoteneed", lambda a: a.get("files") or [],

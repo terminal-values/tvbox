@@ -119,14 +119,13 @@ def test_rules_cover_files_below_a_directory_line(folder, state):
         assert r.save() is True and r.save() is False
 
 
-def test_rules_remove_and_dropped(folder, state):
+def test_rules_dropped(folder, state):
     rules(folder, "!/a.mov\n!/../src\n!/b.mov\n")
     with bf.Rules(folder, state) as r:
         assert r.paths == ["bigfiles/a.mov", "bigfiles/b.mov"]
         assert r.dropped == ["!/../src"]
-        r.remove("bigfiles/a.mov")
         assert r.save() is True
-    assert (folder / LIST).read_text() == "!/b.mov\n"
+    assert (folder / LIST).read_text() == "!/a.mov\n!/b.mov\n"
 
 
 def test_rules_keep_the_list_in_bigfiles(folder, state):
@@ -222,7 +221,6 @@ class FakeSyncthing:
     def __init__(self):
         self.tree = {}          # path -> size, as db/browse reports it
         self.files = {}         # path -> the db/file answer; a missing path is a 404
-        self.need = []          # [(path, size)]
         self.remote_need = set()
         self.remote_state = "valid"  # db/completion's remoteState for TVhome
         self.busy = False       # if set, the big files' folder is transferring
@@ -336,21 +334,15 @@ class FakeSyncthing:
             if self.remote_state is None:
                 return 200, {"completion": 100}     # Syncthing says nothing of TVhome's state
             return 200, {"completion": 100, "remoteState": self.remote_state}
-        if path in ("/rest/db/need", "/rest/db/remoteneed"):
-            if path == "/rest/db/remoteneed":
-                if query.get("device", [""])[0] != TVHOME_ID:
-                    return 404, {}
-                listed = [(n, 1) for n in sorted(self.remote_need)]
-            else:
-                listed = self.need
-            items = [{"name": n[len("bigfiles/"):], "size": z} for n, z in listed if n.startswith("bigfiles/")]
+        if path == "/rest/db/remoteneed":
+            if query.get("device", [""])[0] != TVHOME_ID:
+                return 404, {}
+            items = [{"name": n[len("bigfiles/"):], "size": 1} for n in sorted(self.remote_need)
+                     if n.startswith("bigfiles/")]
             page, per = int(query.get("page", ["1"])[0]), int(query.get("perpage", ["1000"])[0])
             per = self.page_size or per
             page = 1 if self.stuck else page
-            items = items[(page - 1) * per:page * per]
-            if path == "/rest/db/remoteneed":
-                return 200, {"files": items}
-            return 200, {"progress": items[:1], "queued": items[1:2], "rest": items[2:]}
+            return 200, {"files": items[(page - 1) * per:page * per]}
         return 404, {}
 
     def down(self):
@@ -517,13 +509,11 @@ def test_syncthing_down_is_exit_3(st, run, capsys):
 def test_the_client_answers_what_the_api_answers(st):
     st.tree = {"bigfiles/a/b.mov": 7}
     st.files = {"bigfiles/a/b.mov": {"global": {"size": 7}}}
-    st.need = [("bigfiles/n%d" % i, i) for i in range(2500)]
-    st.remote_need = {"bigfiles/r"}
+    st.remote_need = {"bigfiles/r%d" % i for i in range(2500)}
     c = bf.Syncthing()
     assert c.browse() == {"bigfiles/a/b.mov": 7}
     assert c.file("bigfiles/a/b.mov") == {"global": {"size": 7}} and c.file("bigfiles/zz") is None
-    assert c.need() == [("bigfiles/n%d" % i, i) for i in range(2500)]
-    assert c.remote_need() == {"bigfiles/r"}
+    assert c.remote_need() == st.remote_need
     assert c.my_short_id() == st.my_id[:7]
     assert c.scan() is True
     c.scan(["bigfiles/a b.mov", "bigfiles/c"])
@@ -595,26 +585,15 @@ def test_a_wrong_api_key_is_not_answering(st, tmp_path, monkeypatch):
         bf.Syncthing().browse()
 
 
-def test_need_keeps_going_past_a_short_page(st):
-    st.need = [("bigfiles/n%d" % i, i) for i in range(25)]
+def test_remote_need_keeps_going_past_a_short_page(st):
     st.page_size = 7            # every page is shorter than the perpage asked for
-    assert bf.Syncthing().need() == [("bigfiles/n%d" % i, i) for i in range(25)]
     st.remote_need = {"bigfiles/r%d" % i for i in range(25)}
     assert bf.Syncthing().remote_need() == st.remote_need
 
 
-def test_need_returns_a_name_seen_on_two_pages_once(st):
-    st.need = [("bigfiles/a", 1), ("bigfiles/b", 2), ("bigfiles/a", 1), ("bigfiles/c", 3)]
-    st.page_size = 2
-    assert bf.Syncthing().need() == [("bigfiles/a", 1), ("bigfiles/b", 2), ("bigfiles/c", 3)]
-
-
 def test_a_server_that_ignores_page_is_unreachable(st, monkeypatch):
     monkeypatch.setattr(bf, "MAX_PAGES", 5)
-    st.need = [("bigfiles/a", 1), ("bigfiles/b", 2)]
     st.stuck = True
-    with pytest.raises(bf.Unreachable):
-        bf.Syncthing().need()
     st.remote_need = {"bigfiles/a"}
     with pytest.raises(bf.Unreachable):
         bf.Syncthing().remote_need()
@@ -1809,7 +1788,6 @@ def test_checkup_with_syncthing_down_is_a_warning_and_exit_0(folder, st, run, ca
 
 def test_status_counts_what_has_not_arrived_and_recent_sweeps(folder, state, st, run, capsys):
     set_up_listing(folder, st)
-    st.need = [("bigfiles/review/cut.mp4", 800_000_000), ("doc/a.md", 10)]   # not what status counts
     now = int(time.time())
     (state / "bigfiles-swept.log").write_text(
         json.dumps({"at": now - 2 * 3600, "from": "doc/talks/x.mp4", "to": "bigfiles/doc/talks/x.mp4"}) + "\n"
@@ -1893,15 +1871,6 @@ def asked_to_scan(st):
     return [p for m, p in st.requests if m == "POST" and urlsplit(p).path == "/rest/db/scan"]
 
 
-@pytest.mark.parametrize("state, busy", [("idle", False), ("syncing", True), ("scanning", True),
-                                         ("sync-preparing", True), ("scan-waiting", True),
-                                         ("sync-waiting", True), ("cleaning", True), ("error", True)])
-def test_busy_is_any_state_but_idle(st, state, busy):
-    st.state = state
-    assert bf.Syncthing().busy() is busy
-    assert st.requests[-1] == ("GET", "/rest/db/status?folder=terminalvalues-bigfiles")
-
-
 def test_sync_during_a_transfer_succeeds_and_says_it_waits(folder, st, run, capsys):
     st.tree = {"bigfiles/broll/a.mov": 5}; st.busy = True; st.silent_scans = True
     assert run("sync", "bigfiles/broll/a.mov") == 0
@@ -1977,7 +1946,7 @@ def test_sync_wait_ends_when_a_file_is_no_longer_listed(folder, state, st, run, 
 
     def unlist():
         with bf.Rules(folder, state) as r:
-            r.remove("bigfiles/review"); r.add("bigfiles/review/b.mp4"); r.save()
+            r.paths = ["bigfiles/review/b.mp4"]; r.save()
     slept = polls(monkeypatch, at=2, then=unlist)
     assert run("sync", "--wait", "bigfiles/review") == 1
     assert len(slept) == 2                     # the next poll read the list
@@ -2347,11 +2316,11 @@ def test_sync_says_what_the_fetch_waits_for(folder, st, run, capsys, doing, sile
     assert (folder / LIST).read_text() == "!/a.mov\n"
 
 
-@pytest.mark.parametrize("state, busy", [("idle", False), ("error", True), ("scanning", True)])
-def test_the_client_gives_the_folders_state(st, state, busy):
+@pytest.mark.parametrize("state", ["idle", "error", "scanning"])
+def test_the_client_gives_the_folders_state(st, state):
     st.state = state
-    c = bf.Syncthing()
-    assert c.state() == state and c.busy() is busy
+    assert bf.Syncthing().state() == state
+    assert st.requests[-1] == ("GET", "/rest/db/status?folder=terminalvalues-bigfiles")
 
 
 def test_unsync_gives_no_line_to_a_file_it_deleted(folder, st, run, monkeypatch):
