@@ -201,7 +201,10 @@ class FakeSyncthing:
         self.need = []          # [(path, size)]
         self.remote_need = set()
         self.remote_state = "valid"  # db/completion's remoteState for TVhome
-        self.silent = False     # if set, a scan gets no answer until release is set
+        self.busy = False       # if set, the big files' folder is transferring
+        self.state = None       # db/status's state, if set; else syncing when busy, idle when not
+        self._silent = False
+        self._monkeypatch = None
         self.release = threading.Event()  # ends a silent scan's wait
         self.my_id = "MYBOXAA-BCDEFGH-IJKLMNO-PQRSTUV-WXYZ234-5672345-ABCDEFG-HIJKLMN"
         self.page_size = None   # if set, pages hold this many entries whatever perpage says
@@ -225,6 +228,19 @@ class FakeSyncthing:
             self.ignored_after[rel] = self.scans
         else:
             self.ignored_after.pop(rel, None)
+
+    @property
+    def silent_scans(self):
+        """If set, a scan gets no answer until release is set, as when the folder
+        is transferring; and the client's limit for a scan of the whole folder
+        is shortened, so a test stays fast."""
+        return self._silent
+
+    @silent_scans.setter
+    def silent_scans(self, on):
+        self._silent = on
+        if on:
+            self._monkeypatch.setattr(bf, "SCAN_LIMIT", 0.3)
 
     def browse(self, prefix):
         root = {}
@@ -269,11 +285,13 @@ class FakeSyncthing:
             # was here: unsync asks for one before it changes any line.
             if "sub" not in query:
                 self.scans += 1
-            if self.silent:
+            if self.silent_scans:
                 self.release.wait(10)
             return 200, {}
         if method != "GET":
             return 405, {}
+        if path == "/rest/db/status":
+            return 200, {"state": self.state or ("syncing" if self.busy else "idle")}
         if path == "/rest/db/browse":
             if "prefix" in query:
                 return 404, {}
@@ -309,6 +327,7 @@ class FakeSyncthing:
 @pytest.fixture
 def st(tmp_path, monkeypatch):
     fake = FakeSyncthing()
+    fake._monkeypatch = monkeypatch
 
     class Handler(BaseHTTPRequestHandler):
         def respond(self, method):
@@ -362,11 +381,26 @@ def sparse(path, size):
     open(path, "wb").truncate(size)
 
 
+def arrived(path, size, written):
+    """A partial file as Syncthing makes one: size long, its first written bytes
+    there. Skips the test where the filesystem doesn't keep the rest sparse."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "wb") as f:
+        f.truncate(size)
+        f.write(os.urandom(written))     # random, so no filesystem compresses it
+        f.flush()
+        os.fsync(f.fileno())
+    st = os.stat(path)
+    if not st.st_blocks * 512 < st.st_size:
+        pytest.skip("this filesystem doesn't keep a partial file sparse")
+    return path
+
+
 def set_up_listing(folder, st):
-    st.tree = {"bigfiles/site/tv-talk-3.mp4": 2_900_000_000, "bigfiles/broll/sf-skyline.mov": 1_200_000_000,
+    st.tree = {"bigfiles/site/tv-talk-3.mp4": 2_900_000_000, "bigfiles/broll/sf-skyline.mov": 12_000_000,
                "bigfiles/review/cut.mp4": 800_000_000, "bigfiles/new/d.mov": 5}
     sparse(folder / "bigfiles/site/tv-talk-3.mp4", 2_900_000_000)
-    sparse(folder / "bigfiles/broll/.syncthing.sf-skyline.mov.tmp", 480_000_000)
+    put(folder, "bigfiles/broll/.syncthing.sf-skyline.mov.tmp", size=4_800_000)   # 40% of it, here
     (folder / "bigfiles/new").mkdir(parents=True)
     (folder / "bigfiles/new/d.mov").write_text("12345")
     rules(folder, "!/site\n!/broll/sf-skyline.mov\n!/new/d.mov\n")
@@ -388,7 +422,7 @@ def test_list_in_words(folder, state, st, run, capsys):
     assert run("list") == 0
     assert capsys.readouterr().out == (
         "bigfiles/                size     here\n"
-        "  broll/sf-skyline.mov   1.2 GB   40%\n"
+        "  broll/sf-skyline.mov   12 MB    40%\n"
         "  new/d.mov              5 B      sending\n"
         "  review/cut.mp4         800 MB   -\n"
         "  site/tv-talk-3.mp4     2.9 GB   yes\n")
@@ -447,7 +481,7 @@ def test_shared_says_whether_tvhome_shares_the_big_files_folder(st, remote, shar
 
 
 def test_a_scan_syncthing_doesnt_answer_in_time_is_not_an_error(st):
-    st.silent = True
+    st.silent_scans = True
     start = time.monotonic()
     assert bf.Syncthing().scan() is False
     assert time.monotonic() - start < 3
@@ -455,7 +489,7 @@ def test_a_scan_syncthing_doesnt_answer_in_time_is_not_an_error(st):
 
 
 def test_a_scan_of_named_files_waits_for_its_answer(st):
-    st.silent = True
+    st.silent_scans = True
     threading.Timer(2.5, st.release.set).start()     # Syncthing answers when it's done
     start = time.monotonic()
     assert bf.Syncthing().scan(["bigfiles/a.mov"]) is True
@@ -641,7 +675,7 @@ def test_unsync_scans_each_file_before_asking_about_it(folder, st, run):
     rules(folder, "!/review\n")
     st.held("bigfiles/review/b.mp4"); st.held("bigfiles/review/c.mp4")
     assert run("unsync", "bigfiles/review") == 0
-    method, first = st.requests[0]
+    method, first = [r for r in st.requests if urlsplit(r[1]).path != "/rest/db/status"][0]
     assert method == "POST" and urlsplit(first).path == "/rest/db/scan"
     assert parse_qs(urlsplit(first).query)["sub"] == ["review/b.mp4", "review/c.mp4"]
     assert any(urlsplit(p).path == "/rest/db/file" for _, p in st.requests[1:])
@@ -728,7 +762,8 @@ def test_unsync_deletes_nothing_if_syncthing_stops_answering_while_it_waits(fold
     threading.Thread(target=stop, daemon=True).start()
     assert run("unsync", "bigfiles/a.mov") == 3
     assert (folder / "bigfiles/a.mov").exists()
-    assert "isn't answering" in capsys.readouterr().err
+    assert (folder / LIST).read_text() == "!/a.mov\n"      # its line back, so it goes on syncing
+    assert capsys.readouterr().err == "The box's Syncthing isn't answering yet. Try again in a minute.\n"
 
 
 def test_unsync_one_file_from_a_followed_directory(folder, st, run, capsys):
@@ -893,7 +928,7 @@ def test_unsync_leaves_a_linked_directory_inside_alone(folder, st, run):
 
 
 def test_unsync_what_isnt_here(folder, st, run, capsys):
-    rules(folder, "!/other.mov\n")
+    rules(folder, "!/other.mov\n"); st.tree = {"bigfiles/broll/a.mov": 5}
     assert run("unsync", "bigfiles/broll/a.mov") == 0
     assert capsys.readouterr().out == "bigfiles/broll/a.mov isn't on this computer.\n"
     assert (folder / LIST).read_text() == "!/other.mov\n" and st.posts == []
@@ -1608,3 +1643,323 @@ def test_status_with_syncthing_down_prints_nothing_and_exits_3(st, run, capsys):
     st.down()
     assert run("status") == 3
     assert capsys.readouterr().out == ""
+
+
+# --- while a big file transfers -----------------------------------------------
+
+def asked_to_scan(st):
+    """The scans posted, answered or not (posts has only those answered)."""
+    return [p for m, p in st.requests if m == "POST" and urlsplit(p).path == "/rest/db/scan"]
+
+
+@pytest.mark.parametrize("state, busy", [("idle", False), ("syncing", True), ("scanning", True),
+                                         ("sync-preparing", True), ("scan-waiting", True),
+                                         ("sync-waiting", True), ("cleaning", True), ("error", True)])
+def test_busy_is_any_state_but_idle(st, state, busy):
+    st.state = state
+    assert bf.Syncthing().busy() is busy
+    assert st.requests[-1] == ("GET", "/rest/db/status?folder=terminalvalues-bigfiles")
+
+
+def test_sync_during_a_transfer_succeeds_and_says_it_waits(folder, st, run, capsys):
+    st.tree = {"bigfiles/broll/a.mov": 5}; st.busy = True; st.silent_scans = True
+    assert run("sync", "bigfiles/broll/a.mov") == 0
+    assert capsys.readouterr().out == ("Fetching 1 file, 5 B. tv sync shows progress.\n"
+                                       "It starts after the transfer that's running now.\n")
+    assert (folder / "bigfiles/.stignore-bigfiles").read_text() == "!/broll/a.mov\n"
+
+
+@pytest.mark.parametrize("busy, silent", [(True, False), (False, True)])
+def test_sync_says_it_waits_when_busy_or_unanswered(folder, st, run, capsys, busy, silent):
+    st.tree = {"bigfiles/a.mov": 5}; st.busy = busy; st.silent_scans = silent
+    assert run("sync", "bigfiles/a.mov") == 0
+    assert capsys.readouterr().out.endswith("\nIt starts after the transfer that's running now.\n")
+    assert asked_to_scan(st) == ["/rest/db/scan?folder=terminalvalues-bigfiles"]
+
+
+def test_unsync_during_a_transfer_refuses_at_once(folder, st, run, capsys):
+    put(folder, "bigfiles/broll/a.mov"); rules(folder, "!/broll/a.mov\n"); st.held("bigfiles/broll/a.mov"); st.busy = True
+    t0 = time.monotonic(); assert run("unsync", "bigfiles/broll/a.mov") == 1; assert time.monotonic() - t0 < 2
+    assert "is being transferred" in capsys.readouterr().err
+    assert (folder / "bigfiles/broll/a.mov").exists() and st.posts == []
+
+
+def test_unsync_during_a_transfer_says_why_and_changes_nothing(folder, st, run, capsys):
+    put(folder, "bigfiles/review/b.mp4"); rules(folder, "!/review\n"); st.held("bigfiles/review/b.mp4")
+    st.state = "sync-preparing"
+    assert run("unsync", "bigfiles/review/b.mp4") == 1
+    assert capsys.readouterr().err == ("A big file is being transferred, so nothing can be removed just now."
+                                       " tv sync shows when it's done.\n")
+    assert (folder / LIST).read_text() == "!/review\n" and st.posts == []
+
+
+def test_pass_during_a_transfer_is_no_failure(folder, st, run):
+    put(folder, "bigfiles/broll/a.mov"); rules(folder, ""); st.busy = True; st.silent_scans = True
+    assert run("pass") == 0
+    assert (folder / LIST).read_text() == "!/broll/a.mov\n"
+    assert asked_to_scan(st) == ["/rest/db/scan?folder=terminalvalues-bigfiles"]
+
+
+# --- sync --wait --------------------------------------------------------------
+
+def polls(monkeypatch, at=None, then=None):
+    """Count sync --wait's polls, without waiting between them; at the at'th,
+    run then(). The list of sleeps."""
+    slept = []
+
+    def sleep(seconds):
+        slept.append(seconds)
+        if len(slept) == at:
+            then()
+        if len(slept) > 1000:
+            raise AssertionError("still waiting after 1000 polls")
+    monkeypatch.setattr(bf.time, "sleep", sleep)
+    return slept
+
+
+def browses(st):
+    return [p for _, p in st.requests if urlsplit(p).path == "/rest/db/browse"]
+
+
+def test_sync_wait_reads_tvhome_every_fifth_poll(folder, st, run, capsys, monkeypatch):
+    st.tree = {"bigfiles/a.mov": 5}
+    (folder / "bigfiles").mkdir()
+    slept = polls(monkeypatch, at=12, then=lambda: put(folder, "bigfiles/a.mov"))
+    assert run("sync", "--wait", "bigfiles/a.mov") == 0
+    assert len(slept) == 12
+    assert len(browses(st)) == 1 + 2          # sync's own, then the 5th and 10th polls
+    assert capsys.readouterr().out.endswith("Fetched.\n")
+
+
+def test_sync_wait_ends_when_a_file_is_no_longer_listed(folder, state, st, run, capsys, monkeypatch):
+    st.tree = {"bigfiles/review/b.mp4": 5, "bigfiles/review/c.mp4": 5}
+
+    def unlist():
+        with bf.Rules(folder, state) as r:
+            r.remove("bigfiles/review"); r.add("bigfiles/review/b.mp4"); r.save()
+    slept = polls(monkeypatch, at=2, then=unlist)
+    assert run("sync", "--wait", "bigfiles/review") == 1
+    assert len(slept) == 2                     # the next poll read the list
+    out = capsys.readouterr()
+    assert out.err == "bigfiles/review/c.mp4 is no longer being fetched.\n"
+    assert "Fetched." not in out.out
+
+
+def test_sync_wait_ends_when_tvhome_no_longer_has_a_file(folder, st, run, capsys, monkeypatch):
+    st.tree = {"bigfiles/a.mov": 5, "bigfiles/b.mov": 5}
+    polls(monkeypatch, at=1, then=lambda: st.tree.pop("bigfiles/b.mov"))
+    assert run("sync", "--wait", "bigfiles/a.mov", "bigfiles/b.mov") == 1
+    assert capsys.readouterr().err == "TVhome no longer has bigfiles/b.mov.\n"
+    assert len(browses(st)) == 2
+
+
+def test_sync_wait_counts_a_file_here_though_tvhome_lost_it(folder, st, run, capsys, monkeypatch):
+    st.tree = {"bigfiles/a.mov": 5}
+    (folder / "bigfiles").mkdir()
+
+    def arrive_and_leave():
+        put(folder, "bigfiles/a.mov"); st.tree.clear()
+    polls(monkeypatch, at=4, then=arrive_and_leave)
+    assert run("sync", "--wait", "bigfiles/a.mov") == 0
+    assert capsys.readouterr().out.endswith("Fetched.\n")
+
+
+def test_sync_wait_with_syncthing_gone_is_exit_3(folder, st, run, capsys, monkeypatch):
+    st.tree = {"bigfiles/a.mov": 5}
+    polls(monkeypatch, at=1, then=st.down)
+    assert run("sync", "--wait", "bigfiles/a.mov") == 3
+    assert capsys.readouterr().err == "The box's Syncthing isn't answering yet. Try again in a minute.\n"
+
+
+# --- unsync: what it checks, and what it gives back ---------------------------
+
+def test_unsync_of_a_path_that_names_nothing_leaves_the_directory_followed(folder, st, run):
+    put(folder, "bigfiles/review/b.mp4"); rules(folder, "!/review\n"); st.tree = {"bigfiles/review/b.mp4": 1}
+    assert run("unsync", "bigfiles/review/typo.mp4") == 2
+    assert (folder / "bigfiles/.stignore-bigfiles").read_text() == "!/review\n"
+
+
+def test_unsync_of_a_path_that_names_nothing_says_so_and_changes_nothing(folder, st, run, capsys):
+    put(folder, "bigfiles/review/b.mp4"); put(folder, "bigfiles/a.mov")
+    rules(folder, "!/review\n!/a.mov\n"); st.held("bigfiles/a.mov"); st.tree = {"bigfiles/review/b.mp4": 1}
+    assert run("unsync", "bigfiles/a.mov", "bigfiles/review/typo.mp4") == 2
+    assert capsys.readouterr().err == "bigfiles/review/typo.mp4 isn't a big file here or on TVhome.\n"
+    assert (folder / "bigfiles/a.mov").exists() and st.posts == []
+    assert (folder / LIST).read_text() == "!/review\n!/a.mov\n"
+
+
+def test_unsync_takes_a_path_only_tvhome_or_a_line_names(folder, st, run, capsys):
+    rules(folder, "!/review/c.mp4\n"); st.tree = {"bigfiles/broll/a.mov": 5}
+    assert run("unsync", "bigfiles/broll/a.mov", "bigfiles/review") == 0
+    assert capsys.readouterr().out == ("bigfiles/broll/a.mov isn't on this computer.\n"
+                                       "Stopped fetching bigfiles/review.\n")
+    assert (folder / LIST).read_text() == ""
+
+
+def test_a_partial_copy_on_tvhome_doesnt_count(folder, st, run, capsys):
+    put(folder, "bigfiles/broll/a.mov"); rules(folder, "!/broll/a.mov\n"); st.held("bigfiles/broll/a.mov")
+    st.files["bigfiles/broll/a.mov"]["availability"] = [{"id": TVHOME_ID, "fromTemporary": True}]
+    assert run("unsync", "bigfiles/broll/a.mov") == 1
+    assert (folder / "bigfiles/broll/a.mov").exists()
+    assert (folder / LIST).read_text() == "!/broll/a.mov\n"
+    assert "TVhome doesn't have all of bigfiles/broll/a.mov yet" in capsys.readouterr().err
+
+
+def test_a_whole_copy_on_tvhome_counts():
+    answer = {"global": {"version": ["A:2"]}, "local": {"version": ["A:2"]}}
+    for entry, has in [({"id": TVHOME_ID}, True), ({"id": TVHOME_ID, "fromTemporary": False}, True),
+                       ({"id": TVHOME_ID, "fromTemporary": None}, True),
+                       ({"id": TVHOME_ID, "fromTemporary": True}, False), ({"id": "OTHER"}, False)]:
+        assert bf.tvhome_has(dict(answer, availability=[entry]), TVHOME_ID) is has, entry
+
+
+def test_unsync_gives_lines_back_when_something_breaks_partway(folder, st, run, monkeypatch):
+    put(folder, "bigfiles/review/b.mp4"); put(folder, "bigfiles/review/c.mp4")
+    rules(folder, "!/review\n"); st.held("bigfiles/review/b.mp4"); st.held("bigfiles/review/c.mp4")
+    seen, looks = bf._seen, []
+
+    def breaks_at_the_second_look_at_c(path):
+        looks.append(path)
+        if path.endswith("c.mp4") and looks.count(path) == 2:
+            raise RuntimeError("something nobody foresaw")
+        return seen(path)
+    monkeypatch.setattr(bf, "_seen", breaks_at_the_second_look_at_c)
+    with pytest.raises(RuntimeError, match="something nobody foresaw"):
+        run("unsync", "bigfiles/review")
+    assert not (folder / "bigfiles/review/b.mp4").exists()    # deleted before it broke
+    assert (folder / "bigfiles/review/c.mp4").exists()
+    assert (folder / LIST).read_text() == "!/review/c.mp4\n"  # and never a line for b
+
+
+@pytest.mark.parametrize("error", [RuntimeError, KeyboardInterrupt])
+def test_unsync_interrupted_while_it_waits_keeps_the_file_listed(folder, st, run, monkeypatch, error):
+    put(folder, "bigfiles/a.mov"); rules(folder, "!/a.mov\n"); st.held("bigfiles/a.mov")
+    let_go = bf._let_go
+    calls = []
+
+    def breaks_in_the_wait(answer):
+        calls.append(answer)
+        if len(calls) > 1:       # the first is the check, before any line changes
+            raise error("stop")
+        return let_go(answer)
+    monkeypatch.setattr(bf, "_let_go", breaks_in_the_wait)
+    with pytest.raises(error, match="stop"):
+        run("unsync", "bigfiles/a.mov")
+    assert (folder / "bigfiles/a.mov").exists()
+    assert (folder / LIST).read_text() == "!/a.mov\n"
+
+
+# --- percentages, the list, names -------------------------------------------
+
+def test_percent_is_what_has_arrived(folder, st, run, capsys):
+    # the partial file is created at full length (truncate) with 40% of it written
+    # (50 MB: macOS's filesystem keeps a smaller file whole once anything is written to it.)
+    st.tree = {"bigfiles/a.mov": 50_000_000}; rules(folder, "!/a.mov\n")
+    arrived(folder / "bigfiles/.syncthing.a.mov.tmp", 50_000_000, 20_000_000)
+    assert run("list", "--json") == 0
+    got = json.loads(capsys.readouterr().out)["files"]
+    assert [(f["state"], f["percent"]) for f in got] == [("fetching", 40)]
+
+
+def test_percent_of_a_partial_file_with_nothing_in_it_yet_is_0(folder, st, run, capsys):
+    st.tree = {"bigfiles/a.mov": 50_000_000}; rules(folder, "!/a.mov\n")
+    arrived(folder / "bigfiles/.syncthing.a.mov.tmp", 50_000_000, 0)
+    assert run("list", "--json") == 0
+    assert json.loads(capsys.readouterr().out)["files"][0]["percent"] == 0
+
+
+def test_percent_is_never_over_100(folder, st, run, capsys):
+    st.tree = {"bigfiles/a.mov": 10}; rules(folder, "!/a.mov\n")
+    put(folder, "bigfiles/.syncthing.a.mov.tmp", size=9)    # a whole block on disk
+    assert run("list", "--json") == 0
+    assert json.loads(capsys.readouterr().out)["files"][0]["percent"] == 100
+
+
+def test_a_line_that_isnt_utf8_is_dropped(folder, state, run):
+    (folder / "bigfiles").mkdir()
+    (folder / LIST).write_bytes(b"!/a.mov\n!/b\xff.mov\n!/c.mov\n")
+    with bf.Rules(folder, state) as r:
+        assert r.paths == ["bigfiles/a.mov", "bigfiles/c.mov"] and len(r.dropped) == 1
+    assert run("tidy") == 0
+    assert (folder / LIST).read_text() == "!/a.mov\n!/c.mov\n"
+
+
+@pytest.mark.parametrize("command", ["sync", "unsync"])
+@pytest.mark.parametrize("rel", ["bigfiles/.stignore-bigfiles", "bigfiles/.stfolder"])
+def test_the_big_files_folders_own_files_are_refused(folder, st, run, capsys, command, rel):
+    (folder / "bigfiles/.stfolder").mkdir(parents=True); rules(folder, "!/a.mov\n")
+    st.tree = {rel: 5}
+    assert run(command, rel) == 2
+    assert capsys.readouterr().err == "%s is one of the big files' folder's own files.\n" % rel
+    assert (folder / LIST).read_text() == "!/a.mov\n" and st.posts == []
+
+
+def test_browse_leaves_out_the_big_files_folders_own_files(st):
+    st.tree = {"bigfiles/.stignore": 3, "bigfiles/.stignore-bigfiles": 2, "bigfiles/.stfolder/x": 1,
+               "bigfiles/.stversions/a.mov": 5, "bigfiles/a.mov": 7, "bigfiles/x/.stignore": 1}
+    assert bf.Syncthing().browse() == {"bigfiles/a.mov": 7, "bigfiles/x/.stignore": 1}
+
+
+def test_sync_says_why_a_name_cant_be_fetched_by_itself(folder, st, run, capsys):
+    st.tree = {"bigfiles/review/c.mp4 ": 5}
+    assert run("sync", "bigfiles/review/c.mp4 ") == 2
+    assert capsys.readouterr().err == (
+        "bigfiles/review/c.mp4  has a character Syncthing's rules can't name, so it can't be fetched"
+        " by itself. Fetch the directory it is in.\n")
+    assert st.posts == []
+
+
+def test_unsync_says_why_it_cant_list_an_ignored_file_again(folder, st, run, capsys):
+    put(folder, "bigfiles/review/b.mp4"); put(folder, "bigfiles/review/c.mp4 ")
+    rules(folder, "!/review/b.mp4\n"); st.held("bigfiles/review/b.mp4"); st.held("bigfiles/review/c.mp4 ")
+    st.files["bigfiles/review/c.mp4 "]["local"]["ignored"] = True
+    assert run("unsync", "bigfiles/review") == 1
+    err = capsys.readouterr().err
+    assert err == ("bigfiles/review/c.mp4  isn't being synced right now, so TVhome may not have what's"
+                   " on this computer. It has a character Syncthing's rules can't name, so it can't be"
+                   " synced by itself: sync the directory it is in, then try again.\n")
+    assert all((folder / f).exists() for f in ["bigfiles/review/b.mp4", "bigfiles/review/c.mp4 "])
+    assert (folder / LIST).read_text() == "!/review/b.mp4\n"
+
+
+# --- one place for Syncthing not answering, one threshold ---------------------
+
+@pytest.mark.parametrize("argv", [["list"], ["list", "--json"], ["sync", "bigfiles/a.mov"],
+                                  ["unsync", "bigfiles/a.mov"]])
+def test_each_command_says_syncthing_isnt_answering_the_same_way(folder, st, run, capsys, argv):
+    put(folder, "bigfiles/a.mov"); rules(folder, "!/a.mov\n"); st.down()
+    assert run(*argv) == 3
+    out = capsys.readouterr()
+    assert out.out == "" and out.err == "The box's Syncthing isn't answering yet. Try again in a minute.\n"
+
+
+def test_status_with_syncthing_down_says_nothing_at_all(st, run, capsys):
+    st.down()
+    assert run("status") == 3
+    assert capsys.readouterr() == ("", "")
+
+
+def test_pass_that_loses_syncthing_partway_is_exit_3(folder, st, run, capsys, monkeypatch):
+    put(folder, "bigfiles/a.mov"); rules(folder, "")
+
+    def gone(self, subs=None, **kw):
+        raise bf.Unreachable("db/scan: connection refused")
+    monkeypatch.setattr(bf.Syncthing, "scan", gone)
+    assert run("pass") == 3
+    assert capsys.readouterr().err == "The box's Syncthing isn't answering yet. Try again in a minute.\n"
+
+
+def test_the_threshold_is_one_constant(folder, st, run, capsys, monkeypatch):
+    assert bf.BIG_BYTES == 10485760
+    monkeypatch.delenv("TVBOX_BIG_BYTES")
+    monkeypatch.setattr(bf, "BIG_BYTES", 1000)
+    f = put(folder, "doc/x.mp4", size=2000); old(f)
+    put(folder, "site/y.mp4", size=2000)
+    assert run("pass") == 0 and f.is_symlink()
+    assert run("doctor") == 0
+    assert "site/y.mp4" in json.loads(capsys.readouterr().out.splitlines()[-1])["message"]
+
+
+def test_the_usage_lists_every_command():
+    for command in ["tidy", "list", "sync", "unsync", "pass", "watch", "doctor", "status"]:
+        assert "tvbox-bigfiles %s" % command in bf.__doc__
