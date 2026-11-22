@@ -59,15 +59,31 @@ fi
 
 conf=$(inbox cat /state/syncthing/config.xml 2>/dev/null)
 for want in '<globalAnnounceEnabled>false' '<localAnnounceEnabled>false' '<relaysEnabled>false' \
-            'path="/home/tv/terminalvalues"' 'ignorePerms="true"' 'rescanIntervalS="15"' \
             "id=\"$TVHOME_ID\"" '<address>tcp://tvhome.example-tailnet.ts.net:22000</address>'; do
     case $conf in
         *"$want"*) ok "Syncthing config has $want" ;;
         *) fail "Syncthing config lacks $want" ;;
     esac
 done
-# The big files' folder, nested in the first, with settings of its own.
-big=$(printf '%s\n' "$conf" | sed -n '/<folder id="terminalvalues-bigfiles"/,/<\/folder>/p')
+# Each folder's settings, read from its own block of the config: the
+# documents' folder, and the big files', nested in it.
+block() { printf '%s\n' "$conf" | sed -n "/<folder id=\"$1\"/,/<\/folder>/p"; }
+docs=$(block terminalvalues)
+for want in 'path="/home/tv/terminalvalues"' 'ignorePerms="true"' 'rescanIntervalS="15"' \
+            "<device id=\"$TVHOME_ID\""; do
+    case $docs in
+        *"$want"*) ok "the documents' folder has $want" ;;
+        *) fail "the documents' folder lacks $want" ;;
+    esac
+done
+# Its queue of blocks stays Syncthing's default: only big files' is short.
+queue=$(printf '%s\n' "$docs" | sed -n 's:.*<pullerMaxPendingKiB>\(.*\)</pullerMaxPendingKiB>.*:\1:p')
+if [ -n "$queue" ] && [ "$queue" != 2048 ]; then
+    ok "the documents' folder keeps its own pullerMaxPendingKiB ($queue)"
+else
+    fail "the documents' folder's pullerMaxPendingKiB is '$queue'"
+fi
+big=$(block terminalvalues-bigfiles)
 for want in 'path="/home/tv/terminalvalues/bigfiles"' 'rescanIntervalS="15"' 'ignorePerms="true"' \
             '<pullerMaxPendingKiB>2048</pullerMaxPendingKiB>' "<device id=\"$TVHOME_ID\""; do
     case $big in
