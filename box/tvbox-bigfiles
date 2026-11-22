@@ -308,12 +308,24 @@ class Syncthing:
     def file(self, rel):
         return self._call("db/file", missing=True, folder=BIG, file=inner(rel))
 
-    def state(self):
+    def status(self):
         """What the big files' folder is doing, as db/status says: idle, syncing,
-        scanning, error and so on; "" if it doesn't say."""
+        scanning, error and so on, "" if it doesn't say; and, stopped, why."""
         answer = self._call("db/status", folder=BIG)
-        state = answer.get("state") if isinstance(answer, dict) else None
-        return state if isinstance(state, str) else ""
+        if not isinstance(answer, dict):
+            return "", ""
+        state, error = answer.get("state"), answer.get("error")
+        return (state if isinstance(state, str) else ""), (error if isinstance(error, str) else "")
+
+    def state(self):
+        return self.status()[0]
+
+    def errors(self):
+        """The files Syncthing couldn't fetch, and why: [(path, error)], by path."""
+        answer = self._call("folder/errors", folder=BIG)
+        found = answer.get("errors") if isinstance(answer, dict) else None
+        return sorted((outer(e["path"]), str(e.get("error", ""))) for e in found or []
+                      if isinstance(e, dict) and isinstance(e.get("path"), str))
 
     def busy(self):
         """Whether the big files' folder is doing anything but waiting. Busy, it
@@ -560,22 +572,26 @@ def sync(args):
     remote_need = api.remote_need() if named else set()
     waits = None  # what the fetch waits for, if anything
     with Rules(folder, state) as rules:
-        changed = [rules.add(rel) for rel in targets]
-        if rules.unsaved():
+        for rel in targets:
+            rules.add(rel)
+        fetching = [f for f in named
+                    if state_of(folder, rules, remote_need, f, tree[f])[0] not in ("here", "sending")]
+        if rules.unsaved() or fetching:
             # Asked before the save, so that if Syncthing doesn't answer nothing
             # has changed; and before the scan, after which the transfer
             # running may be this one.
             doing = api.state()
-            rules.save()
-            answered = api.scan()
             if doing == "error":
-                waits = None  # tv doctor tells of that
-            elif doing in READING:
-                waits = "It starts once the box has finished reading the big files."
-            elif doing != "idle" or not answered:
-                waits = "It starts after the transfer that's running now."
-        fetching = [f for f in named
-                    if state_of(folder, rules, remote_need, f, tree[f])[0] not in ("here", "sending")]
+                print("The big files' folder has stopped with an error, so nothing can be fetched."
+                      " tv doctor says what is wrong.", file=sys.stderr)
+                return 1
+            if rules.unsaved():
+                rules.save()
+                answered = api.scan()
+                if doing in READING:
+                    waits = "It starts once the box has finished reading the big files."
+                elif doing != "idle" or not answered:
+                    waits = "It starts after the transfer that's running now."
     if not fetching:
         print("Already here.")
         return 0
@@ -589,7 +605,9 @@ def sync(args):
 
 def _wait_for(folder, state, api, fetching, tree):
     """sync --wait: look every POLL seconds until each file is here, reading the
-    list each time and TVhome's tree every fifth. 1 if one stops being fetched."""
+    list, the folder's state and what Syncthing couldn't fetch each time, and
+    TVhome's tree every fifth. 1 if one stops being fetched or can't be, or the
+    folder stops."""
     left, polls = list(fetching), 0
     while True:
         polls += 1
@@ -603,6 +621,16 @@ def _wait_for(folder, state, api, fetching, tree):
         left = [f for f in left if now[f] == "fetching"]
         if not left:
             break
+        # Stopped, or failing to fetch one of these, it would wait for ever.
+        if api.state() == "error":
+            print("The big files' folder has stopped with an error. tv doctor says what is wrong.",
+                  file=sys.stderr)
+            return 1
+        failed = [(f, why) for f, why in api.errors() if f in left]
+        for f, why in failed:
+            print("Syncthing couldn't fetch %s: %s." % (f, why.rstrip(".")), file=sys.stderr)
+        if failed:
+            return 1
         if polls % 5 == 0:
             tree = api.browse()
             lost = [f for f in left if f not in tree]
@@ -1249,6 +1277,8 @@ def check_up():
         if api.sharing() == "no":  # not connected, the check-up's TVhome check says so
             return {"id": "bigfiles", "status": "warning", "fix": None,
                     "message": NOT_SHARED + " If you have only just updated, ask Danny."}
+        doing, why = api.status()
+        failed = api.errors()
         tree = api.browse()
     except Unreachable:
         return {"id": "bigfiles", "status": "warning",
@@ -1290,6 +1320,15 @@ def check_up():
         here = sum(1 for rel in tree
                    if state_of(folder, rules, set(), rel, tree[rel])[0] in ("here", "sending"))
     said = []
+    stopped = doing == "error"
+    if stopped:
+        said.append("The big files' folder has stopped: %s." % why.rstrip(".") if why
+                    else "The big files' folder has stopped.")
+    if len(failed) == 1:
+        said.append("Syncthing couldn't fetch 1 big file: %s: %s." % (failed[0][0], failed[0][1].rstrip(".")))
+    elif failed:
+        said.append("Syncthing couldn't fetch %d big files. The first: %s: %s."
+                    % (len(failed), failed[0][0], failed[0][1].rstrip(".")))
     changed = not _same_rules(folder)
     if changed:
         said.append("The big files' sync rules have been changed; the box puts TV's back when it"
@@ -1323,7 +1362,7 @@ def check_up():
                     "they're ignored." % dropped)
     if said:
         return {"id": "bigfiles", "status": "warning", "message": " ".join(said),
-                "fix": "start-box" if changed else None}
+                "fix": "start-box" if changed or stopped else None}
     return {"id": "bigfiles", "status": "ok",
             "message": "Big files: %d here, %d on TVhome." % (here, len(tree)), "fix": None}
 

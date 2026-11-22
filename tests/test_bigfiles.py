@@ -205,6 +205,8 @@ class FakeSyncthing:
         self.busy = False       # if set, the big files' folder is transferring
         self.state = None       # db/status's state, if set; else syncing when busy, idle when not
         self.status_fails = False  # if set, db/status is an error
+        self.error = ""         # db/status's error: why the folder stopped, when its state is error
+        self.errors = []        # [(path, error)]: folder/errors, the files Syncthing couldn't fetch
         self._silent = False
         self._monkeypatch = None
         self.release = threading.Event()  # ends a silent scan's wait
@@ -280,6 +282,9 @@ class FakeSyncthing:
             if rel.split("/")[0] in ("", "bigfiles"):
                 return 404, {}  # not a document
             return self._file(rel)
+        if method == "GET" and path == "/rest/folder/errors" and folder == BIG:
+            errors = [{"path": p[len("bigfiles/"):], "error": e} for p, e in self.errors]
+            return 200, {"folder": BIG, "errors": errors or None, "page": 1, "perpage": 65536}
         if not path.startswith("/rest/db/") or folder != BIG:
             return 404, {}
         if method == "POST" and path == "/rest/db/scan":
@@ -295,7 +300,7 @@ class FakeSyncthing:
         if path == "/rest/db/status":
             if self.status_fails:
                 return 500, {}
-            return 200, {"state": self.state or ("syncing" if self.busy else "idle")}
+            return 200, {"state": self.state or ("syncing" if self.busy else "idle"), "error": self.error}
         if path == "/rest/db/browse":
             if "prefix" in query:
                 return 404, {}
@@ -2272,7 +2277,6 @@ def test_unsync_says_what_the_folder_is_doing(folder, st, run, capsys, doing, sa
 
 
 @pytest.mark.parametrize("doing, silent, second", [
-    ("error", False, ""), ("error", True, ""),
     ("scanning", False, "It starts once the box has finished reading the big files.\n"),
     ("scan-waiting", True, "It starts once the box has finished reading the big files.\n"),
     ("sync-waiting", False, "It starts after the transfer that's running now.\n"),
@@ -2320,3 +2324,123 @@ def test_unsync_gives_no_line_to_a_file_gone_from_disk(folder, st, run, monkeypa
     assert run("unsync", "bigfiles/review") == 1      # Syncthing never let go
     assert (folder / "bigfiles/review/b.mp4").exists()
     assert (folder / LIST).read_text() == "!/review/b.mp4\n"
+
+
+# --- a stopped folder, a file that can't be fetched ---------------------------
+
+STOPPED_WHY = "error while loading ignores: open .stignore-bigfiles: no such file or directory"
+
+
+def test_the_client_gives_the_folders_error_and_what_it_couldnt_fetch(st):
+    c = bf.Syncthing()
+    assert c.status() == ("idle", "") and c.errors() == []
+    st.state, st.error = "error", STOPPED_WHY
+    st.errors = [("bigfiles/b/x.mov", "insufficient space"), ("bigfiles/a.mov", "no peers")]
+    assert c.status() == ("error", STOPPED_WHY)
+    assert c.errors() == [("bigfiles/a.mov", "no peers"), ("bigfiles/b/x.mov", "insufficient space")]
+    assert st.requests[-1] == ("GET", "/rest/folder/errors?folder=terminalvalues-bigfiles")
+
+
+def test_checkup_says_first_that_the_folder_has_stopped(folder, st, run, capsys, checkup):
+    sparse(folder / "doc/b.mov", 2000)
+    (folder / "bigfiles/.stignore").write_text("changed\n")
+    st.state, st.error = "error", STOPPED_WHY
+    assert run("doctor") == 0
+    res = json.loads(capsys.readouterr().out)
+    assert res["status"] == "warning" and res["fix"] == "start-box"
+    assert res["message"] == ("The big files' folder has stopped: " + STOPPED_WHY + ". " + RULES_CHANGED
+                              + " 1 file over 10 MB syncs to every member: doc/b.mov. Move it into bigfiles/.")
+
+
+def test_checkup_says_the_folder_has_stopped_with_no_reason_given(folder, st, run, capsys, checkup):
+    st.state = "error"
+    assert run("doctor") == 0
+    res = json.loads(capsys.readouterr().out)
+    assert res["message"] == "The big files' folder has stopped." and res["fix"] == "start-box"
+
+
+def test_checkup_not_shared_comes_before_a_stopped_folder(folder, st, run, capsys, checkup):
+    st.state, st.error, st.remote_state = "error", STOPPED_WHY, "notSharing"
+    assert run("doctor") == 0
+    assert json.loads(capsys.readouterr().out)["message"].startswith("TVhome hasn't shared big files")
+
+
+def test_checkup_names_a_file_syncthing_couldnt_fetch(st, checkup):
+    st.errors = [("bigfiles/broll/a.mov", "insufficient space in folder")]
+    res = checkup()
+    assert res["status"] == "warning"
+    assert res["message"] == "Syncthing couldn't fetch 1 big file: bigfiles/broll/a.mov: insufficient space in folder."
+
+
+def test_checkup_names_the_first_of_the_files_syncthing_couldnt_fetch(st, checkup):
+    st.errors = [("bigfiles/z.mov", "no peers"), ("bigfiles/broll/a.mov", "insufficient space"),
+                 ("bigfiles/m.mov", "no peers")]
+    assert checkup()["message"] == ("Syncthing couldn't fetch 3 big files. The first: bigfiles/broll/a.mov:"
+                                    " insufficient space.")
+
+
+def test_checkup_stopped_comes_before_what_couldnt_be_fetched(folder, st, run, capsys, checkup):
+    st.state, st.error = "error", STOPPED_WHY
+    st.errors = [("bigfiles/a.mov", "no peers")]
+    sparse(folder / "doc/b.mov", 2000)
+    assert run("doctor") == 0
+    msg = json.loads(capsys.readouterr().out)["message"]
+    assert msg.index("has stopped") < msg.index("couldn't fetch") < msg.index("over 10 MB")
+
+
+SYNC_STOPPED = ("The big files' folder has stopped with an error, so nothing can be fetched."
+                " tv doctor says what is wrong.\n")
+
+
+@pytest.mark.parametrize("silent", [False, True])
+def test_sync_refuses_while_the_folder_has_stopped(folder, st, run, capsys, silent):
+    st.tree = {"bigfiles/a.mov": 5}; st.state, st.error = "error", STOPPED_WHY; st.silent_scans = silent
+    rules(folder, "!/old.mov\n")
+    assert run("sync", "bigfiles/a.mov") == 1
+    out = capsys.readouterr()
+    assert out.err == SYNC_STOPPED and out.out == ""
+    assert (folder / LIST).read_text() == "!/old.mov\n" and st.posts == []
+
+
+def test_sync_of_a_file_already_listed_refuses_while_the_folder_has_stopped(folder, st, run, capsys):
+    st.tree = {"bigfiles/a.mov": 5}; st.state = "error"
+    rules(folder, "!/a.mov\n")
+    assert run("sync", "bigfiles/a.mov") == 1
+    assert capsys.readouterr().err == SYNC_STOPPED
+
+
+def test_sync_of_a_file_already_here_is_here_while_the_folder_has_stopped(folder, st, run, capsys):
+    st.tree = {"bigfiles/a.mov": 5}; st.state = "error"
+    rules(folder, "!/a.mov\n"); put(folder, "bigfiles/a.mov")
+    assert run("sync", "bigfiles/a.mov") == 0
+    assert capsys.readouterr().out == "Already here.\n"
+
+
+def test_sync_wait_stops_when_the_folder_stops(folder, st, run, capsys, monkeypatch):
+    st.tree = {"bigfiles/a.mov": 5}
+
+    def stop():
+        st.state, st.error = "error", STOPPED_WHY
+    slept = polls(monkeypatch, at=2, then=stop)
+    assert run("sync", "--wait", "bigfiles/a.mov") == 1
+    assert len(slept) == 2
+    out = capsys.readouterr()
+    assert out.err == "The big files' folder has stopped with an error. tv doctor says what is wrong.\n"
+    assert "Fetched." not in out.out
+
+
+def test_sync_wait_stops_when_syncthing_cant_fetch_the_file(folder, st, run, capsys, monkeypatch):
+    st.tree = {"bigfiles/a.mov": 5, "bigfiles/b.mov": 5}
+    steps = {1: lambda: st.errors.append(("bigfiles/other.mov", "no peers")),     # not one waited for
+             3: lambda: st.errors.append(("bigfiles/b.mov", "insufficient space in folder"))}
+    slept = []
+
+    def sleep(seconds):
+        slept.append(seconds)
+        steps.get(len(slept), lambda: None)()
+        if len(slept) > 1000:
+            raise AssertionError("still waiting after 1000 polls")
+    monkeypatch.setattr(bf.time, "sleep", sleep)
+    assert run("sync", "--wait", "bigfiles/a.mov", "bigfiles/b.mov") == 1
+    assert len(slept) == 3
+    assert capsys.readouterr().err == "Syncthing couldn't fetch bigfiles/b.mov: insufficient space in folder.\n"
