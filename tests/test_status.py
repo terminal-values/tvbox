@@ -171,35 +171,33 @@ def test_json_not_connected_and_not_shared(status):
 # --- big files ----------------------------------------------------------------
 
 def big_json(**kw):
-    return json.dumps({"total": 2000, "need_files": 0, "need_bytes": 0, "need_human": "0 B",
+    return json.dumps({"shared": True, "total": 2000, "need_files": 0, "need_bytes": 0, "need_human": "0 B",
                        "sending": 0, "swept": [], **kw})
 
 
 def test_documents_are_up_to_date_while_big_files_come(status):
-    r = status(local={**DONE_LOCAL, "globalFiles": 2011, "needFiles": 2, "needBytes": 1_200_000_000},
-               remote=DONE_REMOTE,
+    # The documents' lines are Syncthing's figures for the documents' folder, whatever the big files do.
+    r = status(local=DONE_LOCAL, remote=DONE_REMOTE,
                big=big_json(need_files=2, need_bytes=1_200_000_000, need_human="1.2 GB"))
     assert r.stdout == "On TV's tailnet.\nUp to date with TVhome (11 files).\nFetching 2 big files (1.2 GB to go).\n"
 
 
 def test_one_big_file_is_singular(status):
-    r = status(local={**DONE_LOCAL, "globalFiles": 2011, "needFiles": 1, "needBytes": 800_000_000},
-               remote={**DONE_REMOTE, "needItems": 1},
+    r = status(local=DONE_LOCAL, remote=DONE_REMOTE,
                big=big_json(need_files=1, need_bytes=800_000_000, need_human="800 MB", sending=1))
     assert r.stdout == ("On TV's tailnet.\nUp to date with TVhome (11 files).\n"
                         "Fetching 1 big file (800 MB to go).\nSending 1 big file to TVhome.\n")
 
 
 def test_big_files_being_sent(status):
-    r = status(local={**DONE_LOCAL, "globalFiles": 2011}, remote={**DONE_REMOTE, "needItems": 2},
-               big=big_json(sending=2))
+    r = status(local=DONE_LOCAL, remote=DONE_REMOTE, big=big_json(sending=2))
     assert r.stdout == ("On TV's tailnet.\nUp to date with TVhome (11 files).\n"
                         "Sending 2 big files to TVhome.\n")
 
 
 def test_documents_and_big_files_both_still_to_fetch(status):
-    r = status(local={**DONE_LOCAL, "globalFiles": 2011, "needFiles": 5, "needBytes": 1_202_202_010},
-               remote={**DONE_REMOTE, "needItems": 4},
+    r = status(local={**DONE_LOCAL, "needFiles": 3, "needBytes": 2202010},
+               remote={**DONE_REMOTE, "needItems": 3},
                big=big_json(need_files=2, need_bytes=1_200_000_000, need_human="1.2 GB", sending=1))
     assert r.stdout == (
         "On TV's tailnet.\n"
@@ -215,11 +213,11 @@ def test_a_sweep_is_reported(status):
                         "Moved doc/talks/x.mp4 into bigfiles/ and left a link in its place.\n")
 
 
-def test_the_documents_share_never_goes_below_zero(status):
-    # Syncthing's two answers are taken a moment apart.
-    r = status(local={**DONE_LOCAL, "globalFiles": 2, "needFiles": 1}, remote=DONE_REMOTE,
-               big=big_json(total=5, need_files=3, need_bytes=10, need_human="10 B"))
-    assert r.stdout.startswith("On TV's tailnet.\nUp to date with TVhome (0 files).\n")
+def test_big_files_not_shared_yet(status):
+    r = status(local=DONE_LOCAL, remote=DONE_REMOTE,
+               big=big_json(shared=False, total=0))
+    assert r.stdout == ("On TV's tailnet.\nUp to date with TVhome (11 files).\n"
+                        "TVhome hasn't shared big files with this box yet.\n")
 
 
 def test_without_tvbox_bigfiles_nothing_changes(status):
@@ -228,20 +226,43 @@ def test_without_tvbox_bigfiles_nothing_changes(status):
     assert r.stdout == "On TV's tailnet.\nGetting TV's documents from TVhome: 3 of 11 files to go (2.1 MB).\n"
     r = status(local=DONE_LOCAL, remote=DONE_REMOTE, big="")
     assert r.stdout == "On TV's tailnet.\nUp to date with TVhome (11 files).\n"
+    r = status(local=DONE_LOCAL, remote=DONE_REMOTE, big='{"shared": true, "total": "x"}')
+    assert r.stdout == "On TV's tailnet.\nUp to date with TVhome (11 files).\n"
 
 
 def test_json_with_big_files(status):
     swept = [{"from": "doc/a.mp4", "to": "bigfiles/doc/a.mp4"}]
-    r = status(local={**DONE_LOCAL, "globalFiles": 2011, "needFiles": 2, "needBytes": 1_200_000_000},
+    r = status(local={**DONE_LOCAL, "needFiles": 3, "needBytes": 2202010},
                remote={**DONE_REMOTE, "needItems": 1}, args=["--json"],
                big=big_json(need_files=2, need_bytes=1_200_000_000, need_human="1.2 GB", sending=1, swept=swept))
     out = json.loads(r.stdout)
     assert r.returncode == 0
-    assert out["sync"] == sync(files=2011, need_files=2, need_bytes=1_200_000_000, sending=1, swept=swept,
-                               big={"total": 2000, "need_files": 2, "need_bytes": 1_200_000_000, "sending": 1})
+    assert out["sync"] == sync(need_files=3, need_bytes=2202010, sending=1, swept=swept,
+                               big={"shared": True, "total": 2000, "need_files": 2,
+                                    "need_bytes": 1_200_000_000, "sending": 1})
+
+
+def test_json_with_big_files_not_shared(status):
+    r = status(local=DONE_LOCAL, remote=DONE_REMOTE, args=["--json"], big=big_json(shared=False, total=0))
+    assert json.loads(r.stdout)["sync"]["big"] == {"shared": False, "total": 0, "need_files": 0,
+                                                   "need_bytes": 0, "sending": 0}
 
 
 def test_json_without_big_files(status):
     r = status(local=DONE_LOCAL, remote=DONE_REMOTE, args=["--json"])
     out = json.loads(r.stdout)["sync"]
     assert out["big"] is None and out["swept"] == []
+
+
+def test_the_big_files_are_asked_for_with_a_time_limit(status, tmp_path):
+    # A fake timeout records its first argument and runs the rest.
+    fake = tmp_path / "bin" / "timeout"
+    fake.write_text('#!/bin/sh\necho "$*" >> "$TIMEOUT_LOG"; shift; exec "$@"\n')
+    fake.chmod(0o755)
+    os.environ["TIMEOUT_LOG"] = str(tmp_path / "timeouts")
+    try:
+        r = status(local=DONE_LOCAL, remote=DONE_REMOTE, big=big_json())
+    finally:
+        del os.environ["TIMEOUT_LOG"]
+    assert r.returncode == 0
+    assert "10 tvbox-bigfiles status" in (tmp_path / "timeouts").read_text().splitlines()

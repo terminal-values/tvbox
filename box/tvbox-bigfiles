@@ -37,6 +37,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+NOT_SHARED = "TVhome hasn't shared big files with this box yet."
 FILE = ".stignore-bigfiles"
 DOCS = "terminalvalues"            # the documents' Syncthing folder: the TVhome Folder
 BIG = "terminalvalues-bigfiles"    # the big files' Syncthing folder: its bigfiles/
@@ -171,6 +172,12 @@ class Rules:
                 self.dropped.append(line)
             elif rel not in self.paths:
                 self.paths.append(rel)
+
+    def read(self):
+        """Load the list without taking the lock: a read sees the file whole,
+        since a save replaces it in one step."""
+        self._load()
+        return self
 
     def covers(self, rel):
         return _covered(self.paths, rel)
@@ -373,18 +380,23 @@ def state_of(folder, rules, remote_need, rel, size):
     except OSError:
         pass
     if rules.covers(rel):
-        head, name = os.path.split(path)
-        try:
-            # Syncthing makes the partial file at full length and fills it in
-            # any order: what has arrived is the space it takes up.
-            st = os.stat(os.path.join(head, ".syncthing.%s.tmp" % name))
-            done = min(getattr(st, "st_blocks", 0) * 512, size)
-        except OSError:
-            done = 0
+        done = _arrived(folder, rel, size)
         # Where the filesystem keeps no partial file sparse, it takes up the
         # whole size at once: only a whole file is 100%.
         return "fetching", (min(done * 100 // size, 99) if size else 0)
     return "absent", 0
+
+
+def _arrived(folder, rel, size):
+    """Bytes of a file that have come: the space its partial file takes up."""
+    head, name = os.path.split(os.path.join(os.fspath(folder), rel))
+    try:
+        # Syncthing makes the partial file at full length and fills it in
+        # any order: what has arrived is the space it takes up.
+        st = os.stat(os.path.join(head, ".syncthing.%s.tmp" % name))
+        return min(getattr(st, "st_blocks", 0) * 512, size)
+    except OSError:
+        return 0
 
 
 def human(size):
@@ -397,6 +409,12 @@ def human(size):
 def list_files(as_json):
     folder, state = _where()
     api = Syncthing()
+    if not api.shared():
+        if as_json:
+            print(json.dumps({"shared": False, "files": [], "followed": []}))
+        else:
+            print(NOT_SHARED)
+        return 0
     tree = api.browse()
     remote_need = api.remote_need() if tree else set()
     with Rules(folder, state) as rules:
@@ -406,7 +424,7 @@ def list_files(as_json):
             files.append({"path": rel, "size": tree[rel], "state": st, "percent": pct})
         followed = sorted(p for p in rules.paths if any(rel.startswith(p + "/") for rel in tree))
     if as_json:
-        print(json.dumps({"files": files, "followed": followed}))
+        print(json.dumps({"shared": True, "files": files, "followed": followed}))
         return 0
     if not files:
         print("TVhome has no big files yet.")
@@ -445,15 +463,25 @@ def swept_lately(state, within=86400):
 def status():
     """What tvbox-status needs about big files, as JSON. Takes no lock: it reads
     only Syncthing and the sweep's log."""
-    _, state = _where()
+    folder, state = _where()
     api = Syncthing()
-    total = len(api.browse())
-    need = [(p, z) for p, z in api.need() if p.startswith("bigfiles/")]
-    sending = sum(1 for p in api.remote_need() if p.startswith("bigfiles/"))
-    need_bytes = sum(z for _, z in need)
-    print(json.dumps({"total": total, "need_files": len(need), "need_bytes": need_bytes,
-                      "need_human": human(need_bytes), "sending": sending,
-                      "swept": swept_lately(state)}))
+    shared = api.shared()
+    need_files = need_bytes = sending = total = 0
+    if shared:
+        tree = api.browse()
+        total = len(tree)
+        remote_need = api.remote_need() if tree else set()
+        rules = Rules(folder, state).read()
+        for rel, size in tree.items():
+            kind = state_of(folder, rules, remote_need, rel, size)[0]
+            if kind == "fetching":
+                need_files += 1
+                need_bytes += max(size - _arrived(folder, rel, size), 0)
+            elif kind == "sending":
+                sending += 1
+    print(json.dumps({"shared": shared, "total": total, "need_files": need_files,
+                      "need_bytes": need_bytes, "need_human": human(need_bytes),
+                      "sending": sending, "swept": swept_lately(state)}))
     return 0
 
 
@@ -473,9 +501,15 @@ def resolve(folder, rel):
     return path
 
 
+def _shown(rel):
+    """A name for a sentence: in double quotes, control characters written out,
+    so that a trailing space or a stray tab can be seen."""
+    return json.dumps(rel, ensure_ascii=False)
+
+
 def _cant_hold(rel):
     return ("%s has a name the list of big files can't hold, so it can't be removed from this"
-            " computer. Rename it on a computer that has it, then try again." % rel)
+            " computer. Rename it on a computer that has it, then try again." % _shown(rel))
 
 
 def _refused(arg, e, act):
@@ -486,7 +520,7 @@ def _refused(arg, e, act):
         if act == "remove":
             return _cant_hold(arg)
         return ("%s has a character Syncthing's rules can't name, so it can't be fetched by itself."
-                " Fetch the directory it is in." % arg)
+                " Fetch the directory it is in." % _shown(arg))
     return "%s isn't in bigfiles/, so there is nothing to %s." % (arg, act)
 
 
@@ -1174,11 +1208,30 @@ def _first(paths):
     return paths[0] if len(paths) == 1 else "%s (and %d more)" % (paths[0], len(paths) - 1)
 
 
+def _same_rules(folder):
+    """Whether bigfiles/.stignore is the box's own, byte for byte. A missing one
+    is changed; with no copy of the box's own to compare, nothing is."""
+    try:
+        with open(os.environ.get("TVBOX_STIGNORE_BIG", "/etc/tvbox/stignore-bigfiles"), "rb") as f:
+            ours = f.read()
+    except OSError:
+        return True
+    try:
+        with open(os.path.join(os.fspath(folder), "bigfiles", ".stignore"), "rb") as f:
+            return f.read() == ours
+    except OSError:
+        return False
+
+
 def check_up():
     """The check-up's big files check: one result, as a dict."""
     folder, state = _where()
     try:
-        tree = Syncthing().browse()
+        api = Syncthing()
+        if not api.shared():
+            return {"id": "bigfiles", "status": "warning", "fix": None,
+                    "message": NOT_SHARED + " If you have only just updated, ask Danny."}
+        tree = api.browse()
     except Unreachable:
         return {"id": "bigfiles", "status": "warning",
                 "message": "Not checked: the box's Syncthing isn't answering.", "fix": None}
@@ -1219,6 +1272,10 @@ def check_up():
         here = sum(1 for rel in tree
                    if state_of(folder, rules, set(), rel, tree[rel])[0] in ("here", "sending"))
     said = []
+    changed = not _same_rules(folder)
+    if changed:
+        said.append("The big files' sync rules have been changed; the box puts TV's back when it"
+                    " starts (tv stop, then tv start).")
     if len(over) == 1:
         said.append("1 file over 10 MB syncs to every member: %s. Move it into bigfiles/." % over[0])
     elif over:
@@ -1247,7 +1304,8 @@ def check_up():
         said.append("The list of this box's big files had %d lines that aren't TV's; "
                     "they're ignored." % dropped)
     if said:
-        return {"id": "bigfiles", "status": "warning", "message": " ".join(said), "fix": None}
+        return {"id": "bigfiles", "status": "warning", "message": " ".join(said),
+                "fix": "start-box" if changed else None}
     return {"id": "bigfiles", "status": "ok",
             "message": "Big files: %d here, %d on TVhome." % (here, len(tree)), "fix": None}
 

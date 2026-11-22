@@ -131,6 +131,11 @@ def test_bigfiles_result_is_passed_on(doctor):
     assert res["bigfiles"]["status"] == "warning" and res["bigfiles"]["message"] == "x"
 
 
+def test_bigfiles_fix_is_passed_on(doctor):
+    r, res = doctor(bigfiles='{"id": "bigfiles", "status": "warning", "message": "x", "fix": "start-box"}')
+    assert res["bigfiles"]["fix"] == "start-box"
+
+
 def test_bigfiles_check_is_given_a_time_limit(doctor, tmp_path):
     # A fake timeout records its first argument and runs the rest.
     fake(tmp_path / "bin", "timeout", 'echo "$*" >> "$TIMEOUT_LOG"; shift; exec "$@"')

@@ -1,4 +1,5 @@
 """box/tvbox-bigfiles: the list of big files this box has opted to sync."""
+import fcntl
 import json
 import os
 import subprocess
@@ -429,6 +430,21 @@ def test_list_in_words(folder, state, st, run, capsys):
         "  new/d.mov              5 B      sending\n"
         "  review/cut.mp4         800 MB   -\n"
         "  site/tv-talk-3.mp4     2.9 GB   yes\n")
+
+
+def test_list_when_tvhome_shares_no_big_files(folder, state, st, run, capsys):
+    set_up_listing(folder, st); st.remote_state = "notSharing"
+    assert run("list") == 0
+    assert capsys.readouterr().out == "TVhome hasn't shared big files with this box yet.\n"
+    assert run("list", "--json") == 0
+    assert json.loads(capsys.readouterr().out) == {"shared": False, "files": [], "followed": []}
+    assert not [r for r in st.requests if r[1].startswith("/rest/db/browse")]
+
+
+def test_list_json_says_it_is_shared(folder, state, st, run, capsys):
+    set_up_listing(folder, st)
+    assert run("list", "--json") == 0
+    assert json.loads(capsys.readouterr().out)["shared"] is True
 
 
 def test_nothing_there_yet(st, run, capsys):
@@ -1422,6 +1438,12 @@ def test_sweep_starts_each_pass_with_no_remembered_comparisons(folder, st, run, 
 def checkup(folder, state, st, run, capsys, monkeypatch):
     monkeypatch.setenv("TVBOX_STIGNORE", str(ROOT / "box" / "stignore"))
     monkeypatch.setenv("TVBOX_BIG_BYTES", "1000")
+    # The rules in the folder are the box's own, unless a test says otherwise.
+    ours = folder.parent / "stignore-bigfiles"
+    ours.write_text("*\n")
+    monkeypatch.setenv("TVBOX_STIGNORE_BIG", str(ours))
+    (folder / "bigfiles").mkdir(exist_ok=True)
+    (folder / "bigfiles/.stignore").write_text("*\n")
 
     def go():
         assert run("doctor") == 0
@@ -1611,6 +1633,40 @@ def test_checkup_joins_its_sentences_in_order(folder, state, st, checkup):
     assert [msg.index(m) for m in marks] == sorted(msg.index(m) for m in marks)
 
 
+def test_checkup_says_when_tvhome_shares_no_big_files(folder, st, run, capsys, checkup):
+    sparse(folder / "doc/b.mov", 2000)          # the other checks would have something to say
+    (folder / "bigfiles/.stignore").write_text("changed\n")
+    st.remote_state = "notSharing"
+    assert run("doctor") == 0
+    assert json.loads(capsys.readouterr().out) == {
+        "id": "bigfiles", "status": "warning", "fix": None,
+        "message": "TVhome hasn't shared big files with this box yet. If you have only just updated, ask Danny."}
+    assert not [r for r in st.requests if r[1].startswith("/rest/db/browse")]
+
+
+RULES_CHANGED = ("The big files' sync rules have been changed; the box puts TV's back when it starts"
+                 " (tv stop, then tv start).")
+
+
+@pytest.mark.parametrize("mine", ["*\n#include x\n", "*", "", None])
+def test_checkup_says_when_the_rules_in_the_folder_have_changed(folder, run, capsys, checkup, mine):
+    if mine is None:
+        (folder / "bigfiles/.stignore").unlink()
+    else:
+        (folder / "bigfiles/.stignore").write_text(mine)
+    assert run("doctor") == 0
+    assert json.loads(capsys.readouterr().out) == {
+        "id": "bigfiles", "status": "warning", "message": RULES_CHANGED, "fix": "start-box"}
+
+
+def test_checkup_rules_warning_comes_before_the_others(folder, run, capsys, checkup):
+    sparse(folder / "doc/b.mov", 2000)
+    (folder / "bigfiles/.stignore").write_text("changed\n")
+    assert run("doctor") == 0
+    res = json.loads(capsys.readouterr().out)
+    assert res["message"].startswith(RULES_CHANGED + " 1 file over 10 MB") and res["fix"] == "start-box"
+
+
 def test_checkup_with_syncthing_down_is_a_warning_and_exit_0(folder, st, run, capsys, monkeypatch):
     st.down()
     assert run("doctor") == 0
@@ -1621,25 +1677,69 @@ def test_checkup_with_syncthing_down_is_a_warning_and_exit_0(folder, st, run, ca
 
 # --- status, for tvbox-status ------------------------------------------------
 
-def test_status_counts_big_files_and_recent_sweeps(folder, state, st, run, capsys):
+def test_status_counts_what_has_not_arrived_and_recent_sweeps(folder, state, st, run, capsys):
     set_up_listing(folder, st)
-    st.need = [("bigfiles/review/cut.mp4", 800_000_000), ("doc/a.md", 10), ("bigfiles/broll/sf-skyline.mov", 1_200_000_000)]
-    st.remote_need = {"bigfiles/new/d.mov", "doc/b.md"}
+    st.need = [("bigfiles/review/cut.mp4", 800_000_000), ("doc/a.md", 10)]   # not what status counts
     now = int(time.time())
     (state / "bigfiles-swept.log").write_text(
         json.dumps({"at": now - 2 * 3600, "from": "doc/talks/x.mp4", "to": "bigfiles/doc/talks/x.mp4"}) + "\n"
         "not json at all\n"
         + json.dumps({"at": now - 2 * 86400, "from": "doc/old.mp4", "to": "bigfiles/doc/old.mp4"}) + "\n")
     assert run("status") == 0
-    assert json.loads(capsys.readouterr().out) == {
-        "total": 4, "need_files": 2, "need_bytes": 2_000_000_000, "need_human": "2.0 GB",
-        "sending": 1, "swept": [{"from": "doc/talks/x.mp4", "to": "bigfiles/doc/talks/x.mp4"}]}
+    # Only the 12 MB file is being fetched; 40% of it (4.8 MB) is here. The 800 MB file has no line.
+    got = json.loads(capsys.readouterr().out)
+    assert got["shared"] is True and got["total"] == 4 and got["need_files"] == 1
+    assert 7_100_000 <= got["need_bytes"] <= 7_200_000 and got["need_human"] == "7 MB"   # to the filesystem's block
+    assert got["sending"] == 1
+    assert got["swept"] == [{"from": "doc/talks/x.mp4", "to": "bigfiles/doc/talks/x.mp4"}]
+
+
+def test_status_bytes_to_go_fall_as_the_partial_file_fills(folder, state, st, run, capsys):
+    st.tree = {"bigfiles/a.mov": 4_000_000}
+    rules(folder, "!/a.mov\n")
+    left = []
+    for written in (0, 1_000_000, 3_000_000):
+        if written:
+            arrived(folder / "bigfiles/.syncthing.a.mov.tmp", 4_000_000, written)
+        assert run("status") == 0
+        left.append(json.loads(capsys.readouterr().out)["need_bytes"])
+    assert left[0] == 4_000_000 and left[0] > left[1] > left[2] > 0
+
+
+def test_status_counts_a_covered_file_not_here_as_all_to_go(folder, state, st, run, capsys):
+    st.tree = {"bigfiles/a.mov": 700, "bigfiles/b.mov": 5}
+    rules(folder, "!/a.mov\n")
+    assert run("status") == 0
+    got = json.loads(capsys.readouterr().out)
+    assert (got["need_files"], got["need_bytes"]) == (1, 700)
+
+
+def test_status_when_tvhome_shares_nothing(folder, state, st, run, capsys):
+    set_up_listing(folder, st); st.remote_state = "notSharing"
+    st.remote_need = {"bigfiles/new/d.mov"}
+    assert run("status") == 0
+    got = json.loads(capsys.readouterr().out)
+    assert got == {"shared": False, "total": 0, "need_files": 0, "need_bytes": 0, "need_human": "0 B",
+                   "sending": 0, "swept": []}
+    assert not [r for r in st.requests if r[1].startswith("/rest/db/browse")]
+
+
+def test_status_takes_no_lock(folder, state, st, run, capsys):
+    set_up_listing(folder, st)
+    fd = os.open(state / "bigfiles.lock", os.O_RDWR | os.O_CREAT)
+    fcntl.flock(fd, fcntl.LOCK_EX)
+    try:
+        t0 = time.monotonic()
+        assert run("status") == 0 and time.monotonic() - t0 < 2
+    finally:
+        os.close(fd)
 
 
 def test_status_without_a_log_or_big_files(state, st, run, capsys):
     assert run("status") == 0
     assert json.loads(capsys.readouterr().out) == {
-        "total": 0, "need_files": 0, "need_bytes": 0, "need_human": "0 B", "sending": 0, "swept": []}
+        "shared": True, "total": 0, "need_files": 0, "need_bytes": 0, "need_human": "0 B", "sending": 0,
+        "swept": []}
 
 
 def test_status_with_syncthing_down_prints_nothing_and_exits_3(st, run, capsys):
@@ -1907,7 +2007,7 @@ def test_sync_says_why_a_name_cant_be_fetched_by_itself(folder, st, run, capsys)
     st.tree = {"bigfiles/review/c.mp4 ": 5}
     assert run("sync", "bigfiles/review/c.mp4 ") == 2
     assert capsys.readouterr().err == (
-        "bigfiles/review/c.mp4  has a character Syncthing's rules can't name, so it can't be fetched"
+        "\"bigfiles/review/c.mp4 \" has a character Syncthing's rules can't name, so it can't be fetched"
         " by itself. Fetch the directory it is in.\n")
     assert st.posts == []
 
@@ -1993,7 +2093,7 @@ def test_unsync_refuses_a_directory_holding_a_name_the_list_cant_hold(folder, st
     rules(folder, "!/review\n"); st.held("bigfiles/review/b.mp4"); st.held(rel)
     before = (folder / LIST).read_bytes()
     assert run("unsync", "bigfiles/review") == 1
-    assert capsys.readouterr().err == CANT_HOLD % rel
+    assert capsys.readouterr().err == CANT_HOLD % json.dumps(rel, ensure_ascii=False)
     assert (folder / "bigfiles/review/b.mp4").exists() and odd.exists()
     assert (folder / LIST).read_bytes() == before and folder_scans(st) == []
 
@@ -2004,7 +2104,7 @@ def test_unsync_refuses_a_name_the_list_cant_hold_named_directly(folder, st, run
     rules(folder, "!/review\n"); st.held("bigfiles/review/b.mp4"); st.held(rel)
     before = (folder / LIST).read_bytes()
     assert run("unsync", rel) == 1
-    assert capsys.readouterr().err == CANT_HOLD % rel
+    assert capsys.readouterr().err == CANT_HOLD % json.dumps(rel, ensure_ascii=False)
     assert (folder / "bigfiles/review/b.mp4").exists() and odd.exists()
     assert (folder / LIST).read_bytes() == before and st.posts == []
 
