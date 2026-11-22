@@ -130,6 +130,14 @@ if [ "$err" = "" ] && [ -f "$FOLDER/.stignore-bigfiles" ]; then
 else
     fail "after tidy the folder's error is '$err'"
 fi
+# Not a check, only what this computer allows: the sweep hard-links a big
+# file into bigfiles/ where it can, and renames it where it can't.
+if inbox sh -c 'cd /home/tv/terminalvalues && echo x > .tvbox-hardlink && ln .tvbox-hardlink .tvbox-hardlink2' 2>/dev/null; then
+    ok "hard links work in the mounted folder"
+else
+    echo "note: no hard links in the mounted folder; the sweep will rename instead"
+fi
+\rm -f "$FOLDER/.tvbox-hardlink" "$FOLDER/.tvbox-hardlink2"
 # A pass gives a line to a file a member puts in bigfiles/, and none to the
 # Finder's .DS_Store beside it, which the box's rules never sync.
 mkdir -p "$FOLDER/bigfiles/smoke"
