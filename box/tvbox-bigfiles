@@ -944,10 +944,13 @@ def check_up():
                 continue  # it doesn't point into bigfiles/
             if target not in tree and not any(f.startswith(target + "/") for f in tree):
                 links.append(rel)
-    conflicts, never = [], []
+    # A conflict copy is kept on the machine that had the older file, so one
+    # on TVhome is known here only from Syncthing.
+    conflicts = {rel for rel in tree if ".sync-conflict-" in os.path.basename(rel)}
+    never = []
     for rel, path in _walk(folder, ["bigfiles"]):
         if ".sync-conflict-" in os.path.basename(rel):
-            conflicts.append(rel)
+            conflicts.add(rel)
         if never_syncs(rel) and os.path.basename(rel).lower() != ".ds_store":
             never.append(rel)
     over, links, conflicts, never = sorted(over), sorted(links), sorted(conflicts), sorted(never)

@@ -1359,6 +1359,17 @@ def test_checkup_counts_conflict_copies(folder, st, checkup):
                               "Delete the ones that aren't wanted.")
 
 
+def test_checkup_counts_a_conflict_copy_only_tvhome_has(folder, st, checkup):
+    # Syncthing keeps the older file as the copy on the machine that had it:
+    # when that's TVhome, this box knows of the copy only from Syncthing.
+    st.tree = {"bigfiles/b.mov": 5, "bigfiles/b.sync-conflict-20260101-000000-ABC.mov": 5}
+    sparse(folder / "bigfiles/b.mov", 5)
+    sparse(folder / "bigfiles/a.sync-conflict-20260102-000000-ABC.mov", 5)
+    assert checkup()["message"] == ("2 conflict copies in bigfiles/; the first is "
+                                    "bigfiles/a.sync-conflict-20260102-000000-ABC.mov. "
+                                    "Delete the ones that aren't wanted.")
+
+
 def test_checkup_one_conflict_copy(folder, checkup):
     sparse(folder / "bigfiles/b.sync-conflict-1.mov", 5)
     assert checkup()["message"] == ("1 conflict copy in bigfiles/: bigfiles/b.sync-conflict-1.mov. "
