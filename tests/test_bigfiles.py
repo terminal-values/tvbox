@@ -2552,3 +2552,18 @@ def test_unsync_refuses_a_file_tv_never_syncs(folder, st, run, capsys, rel):
     assert capsys.readouterr().err == "%s is a file TV never syncs, so there is nothing of it on TVhome to keep.\n" % rel
     assert (folder / LIST).read_text() == "!/review\n"
     assert (folder / rel).exists() and st.requests == []
+
+
+@pytest.mark.parametrize("argv", [["list"], ["list", "--json"], ["doctor"]])
+def test_list_and_doctor_take_no_lock(folder, state, st, run, capsys, argv):
+    # An unsync holds it for as long as Syncthing takes to let go.
+    set_up_listing(folder, st)
+    fd = os.open(state / "bigfiles.lock", os.O_RDWR | os.O_CREAT)
+    fcntl.flock(fd, fcntl.LOCK_EX)
+    try:
+        got = {}
+        t = threading.Thread(target=lambda: got.setdefault("exit", run(*argv)), daemon=True)
+        t.start(); t.join(3)
+        assert got.get("exit") == 0
+    finally:
+        os.close(fd)

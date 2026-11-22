@@ -447,12 +447,12 @@ def list_files(as_json):
     connected = sharing == "yes"  # if not, the tree is Syncthing's from when it last was
     tree = api.browse()
     remote_need = api.remote_need() if tree else set()
-    with Rules(folder, state) as rules:
-        files = []
-        for rel in sorted(tree):
-            st, pct = state_of(folder, rules, remote_need, rel, tree[rel])
-            files.append({"path": rel, "size": tree[rel], "state": st, "percent": pct})
-        followed = sorted(p for p in rules.paths if any(rel.startswith(p + "/") for rel in tree))
+    rules = Rules(folder, state).read()  # no lock: an unsync holds it for a while
+    files = []
+    for rel in sorted(tree):
+        st, pct = state_of(folder, rules, remote_need, rel, tree[rel])
+        files.append({"path": rel, "size": tree[rel], "state": st, "percent": pct})
+    followed = sorted(p for p in rules.paths if any(rel.startswith(p + "/") for rel in tree))
     if as_json:
         print(json.dumps({"shared": True, "connected": connected, "files": files, "followed": followed}))
         return 0
@@ -1339,10 +1339,10 @@ def check_up():
     # A conflict copy is kept on the machine that had the older file, so one
     # on TVhome is known here only from Syncthing.
     elsewhere = {rel for rel in tree if ".sync-conflict-" in os.path.basename(rel)}
-    with Rules(folder, state) as rules:
-        dropped = len(rules.dropped)
-        here = sum(1 for rel in tree
-                   if state_of(folder, rules, set(), rel, tree[rel])[0] in ("here", "sending"))
+    rules = Rules(folder, state).read()  # no lock: an unsync holds it for a while
+    dropped = len(rules.dropped)
+    here = sum(1 for rel in tree
+               if state_of(folder, rules, set(), rel, tree[rel])[0] in ("here", "sending"))
     conflicts, never, unheld = set(), [], []
     for rel, path in _walk(folder, ["bigfiles"]):
         if _marker(rel):
