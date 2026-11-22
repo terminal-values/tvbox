@@ -1,9 +1,11 @@
 #!/usr/bin/python3
 """tvbox-bigfiles: which big files this box has opted to sync.
 
-The shared folder's bigfiles/ directory is ignored by default. This box
-lists what it wants in .stignore-bigfiles, one line per path, each
-`!/bigfiles/PATH`. That file is the only record; nothing else is kept.
+bigfiles/ is a Syncthing folder of its own, nested in the TVhome Folder,
+whose rules ignore everything by default. This box lists what it wants in
+bigfiles/.stignore-bigfiles, one line per path, each `!/PATH` with PATH
+from bigfiles/. That file is the only record; nothing else is kept.
+Everywhere else a big file is named from the TVhome Folder: bigfiles/PATH.
 
 Every read-modify-write of it holds a flock on $TVBOX_STATE/bigfiles.lock.
 
@@ -35,8 +37,12 @@ import urllib.parse
 import urllib.request
 
 FILE = ".stignore-bigfiles"
-FOLDER_ID = "terminalvalues"
+DOCS = "terminalvalues"            # the documents' Syncthing folder: the TVhome Folder
+BIG = "terminalvalues-bigfiles"    # the big files' Syncthing folder: its bigfiles/
+# The big files' folder's own files, at its root: never a big file.
+MARKERS = {".stfolder", ".stversions", ".stignore", FILE}
 TIMEOUT = 10
+SCAN_LIMIT = 2  # seconds: the big files' folder doesn't answer while it transfers
 MAX_PAGES = 1000
 SPECIAL = "\\*?[]{}"
 POLL = 2  # seconds between looks, for sync --wait
@@ -52,16 +58,28 @@ def _valid(rel):
     # control character, or trailing whitespace, would not come back unchanged.
     # A surrogate is how Python holds a name that isn't UTF-8, which the file
     # can't hold at all.
-    return (parts[0] == "bigfiles" and len(parts) > 1
+    return (parts[0] == "bigfiles" and len(parts) > 1 and parts[1] not in MARKERS
             and all(p not in ("", ".", "..") for p in parts)
             and not any(c < " " or c in "\x7f\x85\u2028\u2029" or "\ud800" <= c <= "\udfff" for c in rel)
             and rel == rel.rstrip())
 
 
+def inner(rel):
+    """A big file's path in the big files' folder: bigfiles/broll/a.mov is broll/a.mov."""
+    if not rel.startswith("bigfiles/"):
+        raise ValueError("not a path under bigfiles/: %r" % rel)
+    return rel[len("bigfiles/"):]
+
+
+def outer(name):
+    """The TVhome Folder's path for a name in the big files' folder."""
+    return "bigfiles/" + name
+
+
 def to_line(rel):
     if not _valid(rel):
         raise ValueError("not a path under bigfiles/: %r" % rel)
-    return "!/" + escape(rel)
+    return "!/" + escape(inner(rel))
 
 
 def from_line(line):
@@ -76,15 +94,15 @@ def from_line(line):
         elif c in SPECIAL:
             return None
         out.append(c)
-    rel = "".join(out)
+    rel = outer("".join(out))
     return rel if _valid(rel) else None
 
 
 class Rules:
-    """The rules file, read and written while holding the lock."""
+    """The list, bigfiles/.stignore-bigfiles, read and written while holding the lock."""
 
     def __init__(self, folder, state):
-        self.path = os.path.join(os.fspath(folder), FILE)
+        self.path = os.path.join(os.fspath(folder), "bigfiles", FILE)
         self.lock = os.path.join(os.fspath(state), "bigfiles.lock")
         self.paths, self.dropped = [], []
         self._saved = None
@@ -141,7 +159,10 @@ class Rules:
         text = "".join(to_line(p) + "\n" for p in self.paths)
         if text == self._saved:
             return False
-        tmp = self.path + ".tmp"
+        os.makedirs(os.path.dirname(self.path), exist_ok=True)
+        # A name of Syncthing's own temporary kind, which neither Syncthing
+        # nor a pass takes for a member's file if it's ever left behind.
+        tmp = os.path.join(os.path.dirname(self.path), ".syncthing.%s.tmp" % FILE.lstrip("."))
         with open(tmp, "w", encoding="utf-8", newline="") as f:
             f.write(text)
         os.replace(tmp, self.path)
@@ -157,6 +178,15 @@ def _where():
 
 class Unreachable(Exception):
     """Syncthing's API didn't answer."""
+
+
+class Silent(Unreachable):
+    """Syncthing took the request but didn't answer in time."""
+
+
+def _timed_out(e):
+    return isinstance(e, TimeoutError) or (
+        isinstance(e, urllib.error.URLError) and isinstance(e.reason, TimeoutError))
 
 
 class Syncthing:
@@ -205,7 +235,13 @@ class Syncthing:
                 return None
             raise Unreachable("%s: %s" % (path, e))
         except (OSError, ValueError, http.client.HTTPException) as e:
+            if _timed_out(e):
+                raise Silent("%s: %s" % (path, e))
             raise Unreachable("%s: %s" % (path, e))
+
+    # The big files' folder: each method takes and gives paths from the TVhome
+    # Folder (bigfiles/broll/a.mov) and asks Syncthing by the path from
+    # bigfiles/ (broll/a.mov).
 
     def browse(self):
         """Every file under bigfiles/ that TVhome has told us of: path to size."""
@@ -218,21 +254,21 @@ class Syncthing:
                     out[path] = int(e.get("size", 0))
                 else:
                     walk(path, e.get("children") or [])
-        walk("bigfiles", self._call("db/browse", folder=FOLDER_ID, prefix="bigfiles") or [])
+        walk("bigfiles", self._call("db/browse", folder=BIG) or [])
         return out
 
     def file(self, rel):
-        return self._call("db/file", missing=True, folder=FOLDER_ID, file=rel)
+        return self._call("db/file", missing=True, folder=BIG, file=inner(rel))
 
     def _paged(self, path, entries, **query):
         """All entries, page by page, until a page has none. First copy of a name wins."""
         got = {}
         for page in range(1, MAX_PAGES + 1):
-            items = entries(self._call(path, folder=FOLDER_ID, page=page, perpage=1000, **query))
+            items = entries(self._call(path, folder=BIG, page=page, perpage=1000, **query))
             if not items:
                 return got
             for x in items:
-                got.setdefault(x["name"], int(x.get("size", 0)))
+                got.setdefault(outer(x["name"]), int(x.get("size", 0)))
         raise Unreachable("%s: more than %d pages" % (path, MAX_PAGES))
 
     def need(self):
@@ -248,12 +284,32 @@ class Syncthing:
         return self._call("system/status")["myID"][:7]
 
     def scan(self, subs=None, timeout=TIMEOUT):
-        """Rescan the folder, or only the files named in subs. Syncthing answers a
-        scan of named files when it is done, which for a big file takes a while."""
+        """Rescan the big files' folder, or only the files named in subs.
+        Syncthing answers a scan of named files when it is done, which for a
+        big file takes a while, and raises if it doesn't answer in timeout.
+        A scan of the whole folder waits SCAN_LIMIT seconds at most: whether
+        Syncthing answered in that time. Busy, it doesn't, and that's no error."""
         if subs:
-            self._call("db/scan", method="POST", timeout=timeout, folder=FOLDER_ID, sub=list(subs))
-        else:
-            self._call("db/scan", method="POST", folder=FOLDER_ID)
+            self._call("db/scan", method="POST", timeout=timeout, folder=BIG,
+                       sub=[inner(s) for s in subs])
+            return True
+        try:
+            self._call("db/scan", method="POST", timeout=SCAN_LIMIT, folder=BIG)
+        except Silent:
+            return False
+        return True
+
+    def shared(self):
+        """Whether TVhome shares the big files' folder with this box."""
+        answer = self._call("db/completion", folder=BIG, device=self._tvhome_id())
+        state = answer.get("remoteState") if isinstance(answer, dict) else None
+        return state not in (None, "notSharing", "unknown")
+
+    # The documents' folder: one read, for the sweep.
+
+    def document(self, rel):
+        """Syncthing's record of a document, or None if it has none."""
+        return self._call("db/file", missing=True, folder=DOCS, file=rel)
 
 
 def state_of(folder, rules, remote_need, rel, size):
@@ -448,15 +504,24 @@ def never_syncs(rel):
                for part in rel.split("/") for name, icase in names)
 
 
+def _marker(rel):
+    """Whether rel is, or is in, one of the big files' folder's own files."""
+    parts = rel.split("/")
+    return len(parts) > 1 and parts[0] == "bigfiles" and parts[1] in MARKERS
+
+
 def files_on_disk(folder, rel):
     """The members' files at or under rel: regular files, never through a symlink,
-    and none that never sync."""
+    and none that never sync, nor the big files' folder's own."""
     full = os.path.join(os.fspath(folder), rel)
     if os.path.islink(full) or not os.path.isdir(full):
         return [rel] if (_regular(full) and not TEMP.match(os.path.basename(rel))
-                         and not never_syncs(rel)) else []
+                         and not never_syncs(rel) and not _marker(rel)) else []
     out = []
-    for root, _, names in os.walk(full):  # doesn't descend into symlinked directories
+    for root, dirs, names in os.walk(full):  # doesn't descend into symlinked directories
+        if os.path.relpath(root, os.fspath(folder)) == "bigfiles":
+            dirs[:] = [d for d in dirs if d not in MARKERS]
+            names = [n for n in names if n not in MARKERS]
         for name in names:
             path = os.path.relpath(os.path.join(root, name), os.fspath(folder))
             if not TEMP.match(name) and _regular(os.path.join(root, name)) and not never_syncs(path):
@@ -824,7 +889,7 @@ def sweep(rules, st):
         try:
             if me is None:
                 me = st.my_short_id()
-            if not _made_here(st.file(rel), me):
+            if not _made_here(st.document(rel), me):
                 continue
             if not _move_out(folder, rules, rel, target, info):
                 stuck.append(rel)
@@ -949,6 +1014,8 @@ def check_up():
     elsewhere = {rel for rel in tree if ".sync-conflict-" in os.path.basename(rel)}
     conflicts, never = set(), []
     for rel, path in _walk(folder, ["bigfiles"]):
+        if _marker(rel):
+            continue
         if ".sync-conflict-" in os.path.basename(rel):
             conflicts.add(rel)
         if never_syncs(rel) and os.path.basename(rel).lower() != ".ds_store":

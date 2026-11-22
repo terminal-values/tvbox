@@ -34,9 +34,10 @@ $RT run -d --name "$NAME" -v "$FOLDER:/home/tv/terminalvalues" -v "$VOL:/state" 
     -e TVHOME_HOST=tvhome.example-tailnet.ts.net \
     -e "TVHOME_SYNCTHING_ID=$TVHOME_ID" "$IMAGE" >/dev/null || { fail "the box doesn't start"; exit 1; }
 
-# Wait for Syncthing to have written its config.
+# Wait for Syncthing to have written its config, the big files' folder last.
 i=0
-until inbox test -s /state/syncthing/config.xml 2>/dev/null && inbox grep -q terminalvalues /state/syncthing/config.xml 2>/dev/null; do
+until inbox test -s /state/syncthing/config.xml 2>/dev/null &&
+      inbox grep -q '<pullerMaxPendingKiB>2048<' /state/syncthing/config.xml 2>/dev/null; do
     i=$((i + 1)); [ $i -gt 60 ] && break; sleep 1
 done
 
@@ -65,6 +66,15 @@ for want in '<globalAnnounceEnabled>false' '<localAnnounceEnabled>false' '<relay
         *) fail "Syncthing config lacks $want" ;;
     esac
 done
+# The big files' folder, nested in the first, with settings of its own.
+big=$(printf '%s\n' "$conf" | sed -n '/<folder id="terminalvalues-bigfiles"/,/<\/folder>/p')
+for want in 'path="/home/tv/terminalvalues/bigfiles"' 'rescanIntervalS="15"' 'ignorePerms="true"' \
+            '<pullerMaxPendingKiB>2048</pullerMaxPendingKiB>' "<device id=\"$TVHOME_ID\""; do
+    case $big in
+        *"$want"*) ok "the big files' folder has $want" ;;
+        *) fail "the big files' folder lacks $want" ;;
+    esac
+done
 if inbox sh -c 'tr "\0" "\n" < /proc/$(pgrep -f "syncthing serve" | head -1)/environ' 2>/dev/null |
    grep -qx 'all_proxy=socks5://127.0.0.1:1055'; then
     ok "Syncthing dials out through the box's proxy"
@@ -76,21 +86,26 @@ if cmp -s "$FOLDER/.stignore" box/stignore; then
 else
     fail "the folder's .stignore isn't box/stignore"
 fi
-if [ -f "$FOLDER/.stignore-bigfiles" ] && [ ! -s "$FOLDER/.stignore-bigfiles" ]; then
-    ok "the folder has an empty .stignore-bigfiles"
+if cmp -s "$FOLDER/bigfiles/.stignore" box/stignore-bigfiles; then
+    ok "bigfiles/.stignore is box/stignore-bigfiles"
 else
-    fail "the folder's .stignore-bigfiles is missing or not empty"
+    fail "bigfiles/.stignore isn't box/stignore-bigfiles"
+fi
+if [ -f "$FOLDER/bigfiles/.stignore-bigfiles" ] && [ ! -s "$FOLDER/bigfiles/.stignore-bigfiles" ]; then
+    ok "bigfiles/ has an empty .stignore-bigfiles"
+else
+    fail "bigfiles/.stignore-bigfiles is missing or not empty"
 fi
 key=$(inbox sed -n 's:.*<apikey>\(.*\)</apikey>.*:\1:p' /state/syncthing/config.xml)
 stapi() { inbox curl -sf --noproxy '*' -H "X-API-Key: $key" "$@"; }
-# Asks for a scan, waits for the folder to be idle again, and prints the
-# folder's `error` (empty when fine). Prints "NOANSWER" if Syncthing gave
-# no usable answer, so a dead API can't pass for a clean folder.
+# Asks folder $1 for a scan, waits for it to be idle again, and prints its
+# `error` (empty when fine). Prints "NOANSWER" if Syncthing gave no usable
+# answer, so a dead API can't pass for a clean folder.
 folder_error() {
-    stapi -X POST "http://127.0.0.1:8384/rest/db/scan?folder=terminalvalues" >/dev/null 2>&1
+    stapi -X POST "http://127.0.0.1:8384/rest/db/scan?folder=$1" >/dev/null 2>&1
     n=0; st=
     while [ $n -lt 40 ]; do
-        body=$(stapi "http://127.0.0.1:8384/rest/db/status?folder=terminalvalues" 2>/dev/null)
+        body=$(stapi "http://127.0.0.1:8384/rest/db/status?folder=$1" 2>/dev/null)
         st=$(printf '%s' "$body" | jq -r '.state // empty' 2>/dev/null)
         # An error state ("error") is also settled; "scanning" and so on aren't.
         case $st in idle|error) break ;; esac
@@ -101,34 +116,42 @@ folder_error() {
     fi
     printf '%s' "$body" | jq -r '.error'
 }
-err=$(folder_error)
-if [ "$err" = "" ]; then
-    ok "Syncthing reads the folder's ignore rules, include and all"
-else
-    fail "Syncthing's folder error: $err"
-fi
+for id in terminalvalues terminalvalues-bigfiles; do
+    err=$(folder_error $id)
+    if [ "$err" = "" ]; then
+        ok "Syncthing reads $id's ignore rules"
+    else
+        fail "Syncthing's $id error: $err"
+    fi
+done
 if inbox pgrep -f 'tvbox-bigfiles watch' >/dev/null; then
     ok "the box keeps tvbox-bigfiles watch running"
 else
     fail "tvbox-bigfiles watch isn't running in the box"
 fi
 # The same check must be able to fail: without the included file Syncthing
-# stops the folder; tidy puts the file back. (The watcher is paused meanwhile,
-# since its pass would put the file back too.)
+# stops the big files' folder, and only that one; tidy puts the file back.
+# (The watcher is paused meanwhile, since its pass would put the file back too.)
 inbox pkill -STOP -f 'tvbox-bigfiles watch'
-\rm -f "$FOLDER/.stignore-bigfiles"
-err=$(folder_error)
+\rm -f "$FOLDER/bigfiles/.stignore-bigfiles"
+err=$(folder_error terminalvalues-bigfiles)
 case $err in
-    ""|NOANSWER) fail "with .stignore-bigfiles missing, the folder's error is '$err', want one naming the include" ;;
-    *) ok "without .stignore-bigfiles Syncthing stops the folder ($err)" ;;
+    ""|NOANSWER) fail "with bigfiles/.stignore-bigfiles missing, the big files' folder's error is '$err', want one naming the include" ;;
+    *) ok "without bigfiles/.stignore-bigfiles Syncthing stops the big files' folder ($err)" ;;
 esac
+err=$(folder_error terminalvalues)
+if [ "$err" = "" ]; then
+    ok "the documents' folder goes on without it"
+else
+    fail "without bigfiles/.stignore-bigfiles the documents' folder's error is '$err'"
+fi
 inbox pkill -CONT -f 'tvbox-bigfiles watch'
 inbox tvbox-bigfiles tidy >/dev/null 2>&1
-err=$(folder_error)
-if [ "$err" = "" ] && [ -f "$FOLDER/.stignore-bigfiles" ]; then
-    ok "tvbox-bigfiles tidy puts the file back and the folder recovers"
+err=$(folder_error terminalvalues-bigfiles)
+if [ "$err" = "" ] && [ -f "$FOLDER/bigfiles/.stignore-bigfiles" ]; then
+    ok "tvbox-bigfiles tidy puts the file back and the big files' folder recovers"
 else
-    fail "after tidy the folder's error is '$err'"
+    fail "after tidy the big files' folder's error is '$err'"
 fi
 # Not a check, only what this computer allows: the sweep hard-links a big
 # file into bigfiles/ where it can, and renames it where it can't.
@@ -143,10 +166,10 @@ fi
 mkdir -p "$FOLDER/bigfiles/smoke"
 echo x > "$FOLDER/bigfiles/smoke/a.mov"; echo x > "$FOLDER/bigfiles/smoke/.DS_Store"
 inbox tvbox-bigfiles pass >/dev/null 2>&1
-if [ "$(cat "$FOLDER/.stignore-bigfiles")" = '!/bigfiles/smoke/a.mov' ]; then
+if [ "$(cat "$FOLDER/bigfiles/.stignore-bigfiles")" = '!/smoke/a.mov' ]; then
     ok "tvbox-bigfiles pass lists what a member puts in bigfiles/"
 else
-    fail "after a pass .stignore-bigfiles holds: $(cat "$FOLDER/.stignore-bigfiles")"
+    fail "after a pass bigfiles/.stignore-bigfiles holds: $(cat "$FOLDER/bigfiles/.stignore-bigfiles")"
 fi
 if inbox grep -q 'ProxyCommand tailscale nc %h %p' /state/home/.ssh/config 2>/dev/null &&
    inbox grep -q 'User tvtest' /state/home/.ssh/config &&

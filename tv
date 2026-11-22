@@ -177,6 +177,15 @@ default_folder() {
     if [ -d "$docs" ]; then folder=$docs/terminalvalues; else folder=$HOME/terminalvalues; fi
 }
 
+# True if folder $1 holds only what Syncthing put there: its markers, and a
+# bigfiles/ holding only the big files' folder's own files.
+only_markers() {
+    rest=$(ls -A "$1" | grep -vxE '\.stfolder|\.stignore|\.DS_Store')
+    [ -z "$rest" ] && return 0
+    [ "$rest" = bigfiles ] && [ -d "$1/bigfiles" ] && [ ! -L "$1/bigfiles" ] &&
+        [ -z "$(ls -A "$1/bigfiles" | grep -vxE '\.stfolder|\.stversions|\.stignore|\.stignore-bigfiles')" ]
+}
+
 quote() { printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"; }
 
 # json_str STRING: STRING as a JSON string literal, for the Mac app's --json
@@ -322,7 +331,7 @@ cmd_join() {
     [ -n "$folder" ] || default_folder
     # A folder holding only Syncthing's markers is one an earlier join made,
     # and the one in the config is TV's whatever it holds.
-    if [ -d "$folder" ] && [ -n "$(ls -A "$folder" | grep -vxE '\.stfolder|\.stignore|\.stignore-bigfiles|\.DS_Store')" ] &&
+    if [ -d "$folder" ] && ! only_markers "$folder" &&
        [ ! -e "$folder/.git" ] && [ "$folder" != "$FOLDER" ] &&
        [ "$adopt" = no ]; then
         die 2 "$folder already has files in it, and isn't a TVhome Folder. Pick another

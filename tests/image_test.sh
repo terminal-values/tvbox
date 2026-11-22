@@ -37,6 +37,12 @@ else
     fail "python3 is missing, or lacks fcntl, json or urllib.request"
 fi
 
+if [ "$(run "$IMAGE" -c 'cat /etc/tvbox/stignore-bigfiles' 2>/dev/null)" = "$(cat box/stignore-bigfiles)" ]; then
+    ok "the big files' folder's rules are in the image"
+else
+    fail "/etc/tvbox/stignore-bigfiles isn't box/stignore-bigfiles"
+fi
+
 got=$(run --user 1234:1234 "$IMAGE" -c 'echo "$(id -u) $HOME"' 2>/dev/null)
 if [ "$got" = "1234 /state/home" ]; then
     ok "it runs as any uid, with HOME in /state"

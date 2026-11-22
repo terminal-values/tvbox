@@ -32,7 +32,7 @@ COPY --from=uv /uv /uvx /usr/local/bin/
 
 COPY tvbox-init tvbox-user tvbox-configure tvbox-join tvbox-identity tvbox-status tvbox-doctor tvbox-pages \
      tvbox-catch-up tvbox-push tvbox-import-key tvbox-phone tvbox-bigfiles /usr/local/bin/
-COPY stignore /etc/tvbox/
+COPY stignore stignore-bigfiles /etc/tvbox/
 RUN chmod 755 /usr/local/bin/tvbox-* \
  && mkdir -p /state /home/tv/terminalvalues && chmod 1777 /state
 
