@@ -108,19 +108,20 @@ invitation does.
 send to every member's computer. TVhome holds all of it. Your computer
 holds only the files you fetch or put there.
 
-`tv sync` lists what TVhome has, with sizes and whether each file is on
-your computer. `tv sync bigfiles/talks/keynote.mp4` fetches one file;
-`tv sync bigfiles/talks` fetches a directory, and files added to it later
-arrive too. A link elsewhere in the folder that points into `bigfiles/`
-works as the path. `--wait` returns when the files have arrived.
+`tv sync` lists what TVhome has, sorted by path, with sizes and whether
+each file is on your computer. `tv sync bigfiles/talks/keynote.mp4`
+fetches one file; `tv sync bigfiles/talks` fetches a directory, and files
+added to it later arrive too. A link elsewhere in the folder that points
+into `bigfiles/` works as the path. `--wait` returns when the files have
+arrived.
 
 ```console
 $ tv sync
 bigfiles/                size     here
-  talks/keynote.mp4      1.4 GB   41%
-  talks/panel.mp4        812 MB   yes
   interviews/raw-1.wav   96 MB    sending
   interviews/raw-2.wav   88 MB    -
+  talks/keynote.mp4      1.4 GB   41%
+  talks/panel.mp4        812 MB   yes
 ```
 
 To free disk space, run `tv unsync PATH`. It removes your copy and leaves
@@ -128,18 +129,22 @@ TVhome's, and it refuses until TVhome has the whole file. Don't delete a
 fetched file in a shell or put it in the Trash: that deletes it on TVhome
 and for everyone, as with any other file in the folder.
 
-A file you put in `bigfiles/` is sent to TVhome within about a minute,
-with no command. A file over 10 MB that you add to `doc/`, `users/`,
-`entity/` or `ledger/` is moved by the box, within a couple of minutes, to
-the same path under `bigfiles/`, and a link is left where it was, so it
-doesn't go to everyone. Only the computer where you added it moves it, and
-`tv status` says when it has.
+A file you put in `bigfiles/` starts going to TVhome within about a
+minute, with no command. A file over 10 MB that you add to `doc/`,
+`users/`, `entity/` or `ledger/` is moved by the box, within a couple of
+minutes, to the same path under `bigfiles/`, and a link is left where it
+was. Until it is moved, a file small enough to finish syncing can reach
+other computers, and is then removed from them. Only the computer where
+you added it moves it, and `tv status` says when it has.
 
-`tv status` reports documents and big files separately, so a long fetch
-doesn't make the documents look out of date. `tv doctor` checks for files
+`tv status` reports documents first and big files after, so a long fetch
+doesn't make the documents look out of date. It also says when TVhome
+hasn't shared big files with this box yet. `tv doctor` checks for files
 over 10 MB that sync to everyone, links to big files TVhome doesn't have,
-and conflict copies. `tv link` works on a big file, and `tv open` on a link
-to one that isn't on your computer says how to fetch it.
+conflict copies, and changes to the box's rules for big files.
+
+`tv link` works on a big file that is on your computer. `tv open` on a
+link to one that isn't says how to fetch it.
 
 ## Limits
 
@@ -147,8 +152,13 @@ This is built for one small organisation's setup, a TVhome machine on its
 own tailnet, and probably isn't much use as it stands to anyone else.
 Windows isn't supported. On a Mac, Apple's `container` passes on no
 file-change notices, so edits wait for a rescan (every 15 seconds).
-Documents and big files don't sync while the box is stopped; the Mac app starts it when
-it opens and stops it when it quits, and opens at login only if you ask.
+Documents and big files don't sync while the box is stopped; the Mac app
+starts it when it opens and stops it when it quits, and opens at login
+only if you ask.
+
+While a big file is transferring to or from your computer, you can't run
+`tv unsync`. A second `tv sync` waits for the transfer that's running.
+Documents can arrive up to about a minute late.
 
 ## Development
 
