@@ -59,7 +59,7 @@ fi
 
 conf=$(inbox cat /state/syncthing/config.xml 2>/dev/null)
 for want in '<globalAnnounceEnabled>false' '<localAnnounceEnabled>false' '<relaysEnabled>false' \
-            "id=\"$TVHOME_ID\"" '<address>tcp://tvhome.example-tailnet.ts.net:22000</address>'; do
+            '<maxFolderConcurrency>-1</maxFolderConcurrency>' "id=\"$TVHOME_ID\"" '<address>tcp://tvhome.example-tailnet.ts.net:22000</address>'; do
     case $conf in
         *"$want"*) ok "Syncthing config has $want" ;;
         *) fail "Syncthing config lacks $want" ;;

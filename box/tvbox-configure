@@ -49,6 +49,10 @@ cli config options local-ann-enabled set false
 cli config options relays-enabled set false
 cli config options natenabled set false
 cli config options uraccepted set -- -1
+# Syncthing lets only as many folders scan or sync at once as it sees CPUs:
+# with one, the documents would wait behind a big file's whole transfer.
+# -1 is no limit.
+cli config options raw-max-folder-concurrency set -- -1
 
 if [ -n "$TVHOME_SYNCTHING_ID" ]; then
     # As JSON: Syncthing 1.29's `devices add --addresses` crashes.
