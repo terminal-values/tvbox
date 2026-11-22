@@ -8,9 +8,11 @@ test:
 image-test:
 	sh tests/image_test.sh
 
-# Starts the box from the image and checks what it sets up (no tailnet needed).
+# Starts the box from the image and checks what it sets up (no tailnet needed),
+# then checks big files against two real Syncthings in a container.
 box-test: image-test
 	sh tests/box_test.sh
+	sh tests/bigfiles_sync_test.sh
 
 # The Mac app (mac/): XcodeGen makes the project, xcodebuild builds it.
 XCODEBUILD = xcodebuild -project mac/TerminalValues.xcodeproj -scheme TerminalValues -derivedDataPath mac/build -quiet
