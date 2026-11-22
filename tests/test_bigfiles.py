@@ -2502,3 +2502,27 @@ def test_sync_wait_stops_when_syncthing_cant_fetch_the_file(folder, st, run, cap
     assert run("sync", "--wait", "bigfiles/a.mov", "bigfiles/b.mov") == 1
     assert len(slept) == 3
     assert capsys.readouterr().err == "Syncthing couldn't fetch bigfiles/b.mov: insufficient space in folder.\n"
+
+
+# --- names the list can't hold, in the check-up --------------------------------
+
+def test_checkup_names_a_file_whose_name_the_list_cant_hold(folder, checkup):
+    put(folder, "bigfiles/review/b.mp4"); odd = unlistable(folder / "bigfiles/review")
+    rules(folder, "!/review/b.mp4\n")
+    rel = str(odd.relative_to(folder))
+    assert checkup()["message"] == ("%s has a name the list of big files can't hold, so it isn't being sent"
+                                    " to TVhome. Rename it." % json.dumps(rel, ensure_ascii=False))
+
+
+def test_checkup_names_the_first_of_the_files_whose_names_the_list_cant_hold(folder, checkup):
+    first = unlistable(folder / "bigfiles/a"); unlistable(folder / "bigfiles/b")
+    rel = str(first.relative_to(folder))
+    assert checkup()["message"] == ("%s (and 1 more) have names the list of big files can't hold, so they"
+                                    " aren't being sent to TVhome. Rename them."
+                                    % json.dumps(rel, ensure_ascii=False))
+
+
+def test_checkup_says_nothing_of_such_a_name_a_directory_line_covers(folder, checkup):
+    unlistable(folder / "bigfiles/review")
+    rules(folder, "!/review\n")
+    assert checkup()["status"] == "ok"

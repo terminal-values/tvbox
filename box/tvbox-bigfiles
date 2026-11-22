@@ -1328,21 +1328,26 @@ def check_up():
     # A conflict copy is kept on the machine that had the older file, so one
     # on TVhome is known here only from Syncthing.
     elsewhere = {rel for rel in tree if ".sync-conflict-" in os.path.basename(rel)}
-    conflicts, never = set(), []
+    with Rules(folder, state) as rules:
+        dropped = len(rules.dropped)
+        here = sum(1 for rel in tree
+                   if state_of(folder, rules, set(), rel, tree[rel])[0] in ("here", "sending"))
+    conflicts, never, unheld = set(), [], []
     for rel, path in _walk(folder, ["bigfiles"]):
         if _marker(rel):
             continue
         if ".sync-conflict-" in os.path.basename(rel):
             conflicts.add(rel)
-        if never_syncs(rel) and os.path.basename(rel).lower() != ".ds_store":
-            never.append(rel)
+        if never_syncs(rel):
+            if os.path.basename(rel).lower() != ".ds_store":
+                never.append(rel)
+        elif (_fault(rel) is Unnameable and not rules.covers(rel) and _regular(path)
+              and not TEMP.match(os.path.basename(rel)) and not SYNCTHING_OWN & set(rel.split("/")[:-1])):
+            unheld.append(rel)  # no line can be given it, so a pass gives it none
     elsewhere -= conflicts
     conflicts |= elsewhere
-    over, links, conflicts, never = sorted(over), sorted(links), sorted(conflicts), sorted(never)
-    with Rules(folder, state) as rules:
-        dropped = len(rules.dropped)
-        here = sum(1 for rel in tree
-                   if state_of(folder, rules, set(), rel, tree[rel])[0] in ("here", "sending"))
+    over, links, conflicts, never, unheld = (sorted(over), sorted(links), sorted(conflicts), sorted(never),
+                                             sorted(unheld))
     said = []
     stopped = doing == "error"
     if stopped:
@@ -1379,6 +1384,12 @@ def check_up():
         said[-1] += " Fetch one that isn't on this computer with tv sync before deleting it."
     if never:
         said.append("%s will never sync: TV keeps names like that out of Syncthing." % _first(never))
+    if len(unheld) == 1:
+        said.append("%s has a name the list of big files can't hold, so it isn't being sent to TVhome."
+                    " Rename it." % _shown(unheld[0]))
+    elif unheld:
+        said.append("%s (and %d more) have names the list of big files can't hold, so they aren't being"
+                    " sent to TVhome. Rename them." % (_shown(unheld[0]), len(unheld) - 1))
     if dropped == 1:
         said.append("The list of this box's big files had 1 line that isn't TV's; it's ignored.")
     elif dropped:
