@@ -996,6 +996,41 @@ def test_unsync_stops_a_fetch_that_hasnt_arrived(folder, st, run, capsys):
     assert st.posts == ["/rest/db/scan?folder=terminalvalues-bigfiles"]
 
 
+def test_unsync_of_a_fetch_that_didnt_finish_removes_its_partial_file(folder, st, run, capsys):
+    rules(folder, "!/broll/a.mov\n!/broll/b.mov\n")
+    put(folder, "bigfiles/broll/.syncthing.a.mov.tmp", size=2000)   # Syncthing clears it only after a day
+    others = [put(folder, rel) for rel in ("bigfiles/broll/.syncthing.b.mov.tmp",   # another file's
+                                           "bigfiles/broll/~syncthing~a.mov.tmp",
+                                           "bigfiles/.syncthing.a.mov.tmp", "bigfiles/broll/sub/.syncthing.a.mov.tmp")]
+    assert run("unsync", "bigfiles/broll/a.mov") == 0
+    assert capsys.readouterr().out == "Stopped fetching bigfiles/broll/a.mov.\n"
+    assert not (folder / "bigfiles/broll/.syncthing.a.mov.tmp").exists()
+    assert all(p.exists() for p in others)
+    assert (folder / LIST).read_text() == "!/broll/b.mov\n"
+
+
+def test_unsync_leaves_the_partial_file_of_a_fetch_a_line_still_asks_for(folder, st, run, monkeypatch):
+    rules(folder, "!/broll/a.mov\n")
+    partial = put(folder, "bigfiles/broll/.syncthing.a.mov.tmp")
+    save = bf.Rules.save
+
+    def save_and_list_it_again(self):
+        if "bigfiles/broll/a.mov" not in self.paths:
+            self.paths.append("bigfiles/broll")    # as if a line still covered it
+        return save(self)
+    monkeypatch.setattr(bf.Rules, "save", save_and_list_it_again)
+    assert run("unsync", "bigfiles/broll/a.mov") == 0
+    assert partial.exists()
+
+
+def test_unsync_leaves_a_partial_file_named_after_a_file_that_is_here(folder, st, run):
+    put(folder, "bigfiles/a.mov"); put(folder, "bigfiles/keep.mov")
+    partial = put(folder, "bigfiles/.syncthing.a.mov.tmp")
+    rules(folder, "!/a.mov\n!/keep.mov\n"); st.held("bigfiles/a.mov")
+    assert run("unsync", "bigfiles/a.mov") == 0
+    assert not (folder / "bigfiles/a.mov").exists() and partial.exists()
+
+
 def test_unsync_refuses_what_isnt_a_big_file(folder, st, run, capsys):
     put(folder, "doc/notes.md")
     for arg in ["doc/notes.md", "bigfiles/../doc/notes.md", "bigfiles"]:

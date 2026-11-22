@@ -979,6 +979,21 @@ def _remove(folder, rules, api, here, files, seen, paths, unfollowed):
                     except FileNotFoundError:
                         pass
                     removed.add(f)
+        # A fetch stopped before it finished leaves its partial file, which
+        # Syncthing clears only after a day: the space it takes is what the
+        # member asked for back. Only the one named after a target with
+        # nothing on disk, now that no line asks for it.
+        for t in gone:
+            full = os.path.join(folder, t)
+            if files[t] or os.path.lexists(full) or rules.covers(t):
+                continue
+            head, name = os.path.split(full)
+            partial = os.path.join(head, ".syncthing.%s.tmp" % name)
+            if _regular(partial):
+                try:
+                    os.remove(partial)
+                except FileNotFoundError:
+                    pass
         dirs = {os.path.dirname(f) for f in removed}
         for t in gone:
             full = os.path.join(folder, t)
