@@ -439,14 +439,41 @@ def test_list_when_tvhome_shares_no_big_files(folder, state, st, run, capsys):
     assert run("list") == 0
     assert capsys.readouterr().out == "TVhome hasn't shared big files with this box yet.\n"
     assert run("list", "--json") == 0
-    assert json.loads(capsys.readouterr().out) == {"shared": False, "files": [], "followed": []}
+    assert json.loads(capsys.readouterr().out) == {"shared": False, "connected": True, "files": [],
+                                                   "followed": []}
     assert not [r for r in st.requests if r[1].startswith("/rest/db/browse")]
 
 
 def test_list_json_says_it_is_shared(folder, state, st, run, capsys):
     set_up_listing(folder, st)
     assert run("list", "--json") == 0
-    assert json.loads(capsys.readouterr().out)["shared"] is True
+    got = json.loads(capsys.readouterr().out)
+    assert got["shared"] is True and got["connected"] is True
+
+
+NOT_CONNECTED = "Not connected to TVhome just now; this is what it had when last connected.\n"
+
+
+@pytest.mark.parametrize("remote", ["unknown", "paused", None])
+def test_list_when_not_connected_shows_what_tvhome_had(folder, state, st, run, capsys, remote):
+    set_up_listing(folder, st); st.remote_state = remote
+    assert run("list") == 0
+    assert capsys.readouterr().out == NOT_CONNECTED + (
+        "bigfiles/                size     here\n"
+        "  broll/sf-skyline.mov   12 MB    40%\n"
+        "  new/d.mov              5 B      sending\n"
+        "  review/cut.mp4         800 MB   -\n"
+        "  site/tv-talk-3.mp4     2.9 GB   yes\n")
+    assert run("list", "--json") == 0
+    got = json.loads(capsys.readouterr().out)
+    assert got["shared"] is True and got["connected"] is False
+    assert [f["path"] for f in got["files"]] == sorted(st.tree) and got["followed"] == ["bigfiles/site"]
+
+
+def test_list_when_not_connected_and_tvhome_had_nothing(st, run, capsys):
+    st.remote_state = "unknown"
+    assert run("list") == 0
+    assert capsys.readouterr().out == NOT_CONNECTED + "TVhome has no big files yet.\n"
 
 
 def test_nothing_there_yet(st, run, capsys):
@@ -1675,6 +1702,15 @@ def test_checkup_says_when_tvhome_shares_no_big_files(folder, st, run, capsys, c
     assert not [r for r in st.requests if r[1].startswith("/rest/db/browse")]
 
 
+@pytest.mark.parametrize("remote", ["unknown", "paused", None])
+def test_checkup_when_not_connected_says_nothing_of_sharing(folder, st, checkup, remote):
+    set_up_listing(folder, st); st.remote_state = remote
+    res = checkup()
+    assert res["status"] == "ok" and res["message"] == "Big files: 2 here, 4 on TVhome."
+    sparse(folder / "doc/b.mov", 2000)
+    assert checkup()["message"] == "1 file over 10 MB syncs to every member: doc/b.mov. Move it into bigfiles/."
+
+
 RULES_CHANGED = ("The big files' sync rules have been changed; the box puts TV's back when it starts"
                  " (tv stop, then tv start).")
 
@@ -1753,6 +1789,14 @@ def test_status_when_tvhome_shares_nothing(folder, state, st, run, capsys):
     assert got == {"shared": False, "total": 0, "need_files": 0, "need_bytes": 0, "need_human": "0 B",
                    "sending": 0, "swept": []}
     assert not [r for r in st.requests if r[1].startswith("/rest/db/browse")]
+
+
+@pytest.mark.parametrize("remote", ["unknown", "paused", None])
+def test_status_when_not_connected_counts_from_what_tvhome_had(folder, state, st, run, capsys, remote):
+    set_up_listing(folder, st); st.remote_state = remote
+    assert run("status") == 0
+    got = json.loads(capsys.readouterr().out)
+    assert got["shared"] is True and got["total"] == 4 and got["need_files"] == 1
 
 
 def test_status_takes_no_lock(folder, state, st, run, capsys):

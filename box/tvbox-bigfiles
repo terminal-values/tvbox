@@ -38,6 +38,7 @@ import urllib.parse
 import urllib.request
 
 NOT_SHARED = "TVhome hasn't shared big files with this box yet."
+NOT_CONNECTED = "Not connected to TVhome just now; this is what it had when last connected."
 FILE = ".stignore-bigfiles"
 DOCS = "terminalvalues"            # the documents' Syncthing folder: the TVhome Folder
 BIG = "terminalvalues-bigfiles"    # the big files' Syncthing folder: its bigfiles/
@@ -415,12 +416,14 @@ def human(size):
 def list_files(as_json):
     folder, state = _where()
     api = Syncthing()
-    if api.sharing() != "yes":
+    sharing = api.sharing()
+    if sharing == "no":
         if as_json:
-            print(json.dumps({"shared": False, "files": [], "followed": []}))
+            print(json.dumps({"shared": False, "connected": True, "files": [], "followed": []}))
         else:
             print(NOT_SHARED)
         return 0
+    connected = sharing == "yes"  # if not, the tree is Syncthing's from when it last was
     tree = api.browse()
     remote_need = api.remote_need() if tree else set()
     with Rules(folder, state) as rules:
@@ -430,8 +433,10 @@ def list_files(as_json):
             files.append({"path": rel, "size": tree[rel], "state": st, "percent": pct})
         followed = sorted(p for p in rules.paths if any(rel.startswith(p + "/") for rel in tree))
     if as_json:
-        print(json.dumps({"shared": True, "files": files, "followed": followed}))
+        print(json.dumps({"shared": True, "connected": connected, "files": files, "followed": followed}))
         return 0
+    if not connected:
+        print(NOT_CONNECTED)
     if not files:
         print("TVhome has no big files yet.")
         return 0
@@ -471,7 +476,7 @@ def status():
     only Syncthing and the sweep's log."""
     folder, state = _where()
     api = Syncthing()
-    shared = api.sharing() == "yes"
+    shared = api.sharing() != "no"  # not connected, it counts from what TVhome had
     need_files = need_bytes = sending = total = 0
     if shared:
         tree = api.browse()
@@ -1241,7 +1246,7 @@ def check_up():
     folder, state = _where()
     try:
         api = Syncthing()
-        if api.sharing() != "yes":
+        if api.sharing() == "no":  # not connected, the check-up's TVhome check says so
             return {"id": "bigfiles", "status": "warning", "fix": None,
                     "message": NOT_SHARED + " If you have only just updated, ask Danny."}
         tree = api.browse()
