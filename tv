@@ -177,6 +177,16 @@ default_folder() {
     if [ -d "$docs" ]; then folder=$docs/terminalvalues; else folder=$HOME/terminalvalues; fi
 }
 
+# True if folder $1 holds only what Syncthing put there: its markers, and a
+# bigfiles/ holding only the big files' folder's own files. A .DS_Store, which
+# the Finder makes in any directory it opens, counts as nothing in either.
+only_markers() {
+    rest=$(ls -A "$1" | grep -vxE '\.stfolder|\.stignore|\.DS_Store')
+    [ -z "$rest" ] && return 0
+    [ "$rest" = bigfiles ] && [ -d "$1/bigfiles" ] && [ ! -L "$1/bigfiles" ] &&
+        [ -z "$(ls -A "$1/bigfiles" | grep -vxE '\.stfolder|\.stversions|\.stignore|\.stignore-bigfiles|\.DS_Store')" ]
+}
+
 quote() { printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"; }
 
 # json_str STRING: STRING as a JSON string literal, for the Mac app's --json
@@ -322,7 +332,7 @@ cmd_join() {
     [ -n "$folder" ] || default_folder
     # A folder holding only Syncthing's markers is one an earlier join made,
     # and the one in the config is TV's whatever it holds.
-    if [ -d "$folder" ] && [ -n "$(ls -A "$folder" | grep -vxE '\.stfolder|\.stignore|\.DS_Store')" ] &&
+    if [ -d "$folder" ] && ! only_markers "$folder" &&
        [ ! -e "$folder/.git" ] && [ "$folder" != "$FOLDER" ] &&
        [ "$adopt" = no ]; then
         die 2 "$folder already has files in it, and isn't a TVhome Folder. Pick another
@@ -530,7 +540,7 @@ cmd_doctor() {
         results="$results$inside,"
     else
         for id in tailnet route tvhome-ssh tvhome-pages tvhome-sync sync-errors folder stignore \
-                  age-key recipient disk-box; do
+                  bigfiles age-key recipient disk-box; do
             dadd "$id" warning "$why"
         done
     fi
@@ -621,7 +631,7 @@ urlencode_path() {
 link_refusal() {
     [ -n "$1" ] || return 0
     first=${1%%/*}
-    case $first in doc|www|ledger|entity|site|users) ;; *) echo git; return ;; esac
+    case $first in doc|www|ledger|entity|site|users|bigfiles) ;; *) echo git; return ;; esac
     hidden=
     old=$IFS; IFS=/; set -f
     for part in $1; do
@@ -815,6 +825,106 @@ cmd_link() {
     fi
 }
 
+# Path $1 with . and .. resolved in the text, without asking the disk, and
+# no empty components (so no trailing slash). Relative stays relative. The
+# separator is a pattern: a Mac's awk splits at newlines too when it's "/".
+tidy_path() {
+    P=$1 awk 'BEGIN {
+        p = ENVIRON["P"]; abs = substr(p, 1, 1) == "/"
+        n = split(p, part, /\//); k = 0
+        for (i = 1; i <= n; i++) {
+            if (part[i] == "" || part[i] == ".") continue
+            if (part[i] == ".." && k > 0 && out[k] != "..") { k--; continue }
+            if (part[i] == ".." && abs) continue
+            out[++k] = part[i]
+        }
+        s = ""
+        for (i = 1; i <= k; i++) s = s (i > 1 ? "/" : "") out[i]
+        printf "%s", (abs ? "/" : "") s
+    }'
+}
+
+# folder_rel ARG: set rel to ARG as a path in the TVhome Folder, or die. ARG
+# needn't exist (a big file not fetched yet), so it's worked out as text, from
+# the physical working directory; a symlink in it isn't followed, since the
+# box follows those. The folder may be named by its physical path or as
+# configured, which differ when it's reached through a symlink. An empty ARG
+# (an unset variable, say) is refused, not taken as the working directory.
+folder_rel() {
+    [ -n "$1" ] || die 2 "An empty path isn't a file in the TVhome Folder."
+    case $1 in /*) p=$1 ;; *) p=$(env pwd -P)/$1 ;; esac
+    p=$(tidy_path "$p")
+    root=$(physical_dir "$FOLDER") || die 2 "The TVhome Folder, $FOLDER, isn't there."
+    given=$(tidy_path "$FOLDER")
+    case $p in
+        "$root"/*) rel=${p#"$root"/} ;;
+        "$given"/*) rel=${p#"$given"/} ;;
+        *) die 2 "$1 isn't in the TVhome Folder ($FOLDER)." ;;
+    esac
+}
+
+# Run tvbox-bigfiles in the box with these arguments, exiting with its status.
+# The box is asked first whether it has it: Apple's container exits 1 for a
+# command that isn't there, as tvbox-bigfiles does when it refuses.
+in_box_bigfiles() {
+    need_box
+    in_box sh -c 'command -v tvbox-bigfiles >/dev/null 2>&1' </dev/null >/dev/null 2>&1 ||
+        die 1 "This box is from before big files. Get the new one with: tv update"
+    in_box tvbox-bigfiles "$@"
+    exit $?
+}
+
+# tvbox-bigfiles takes no --, so a path that starts with a dash gets ./ in front.
+dash_safe() { case $1 in -*) printf './%s\n' "$1" ;; *) printf '%s\n' "$1" ;; esac; }
+
+SYNC_USAGE="Usage: tv sync [--wait] [PATH...]  or  tv sync --json"
+
+# tv sync [--wait] [PATH...], tv sync --json: list TV's big files, or fetch some.
+# Options come before the paths; after --, everything is a path.
+cmd_sync() {
+    need_config
+    wait= json= ended=
+    while [ $# -gt 0 ]; do
+        case $1 in
+            --wait) wait=--wait; shift ;;
+            --json) json=--json; shift ;;
+            --) ended=1; shift; break ;;
+            -*) die 2 "$SYNC_USAGE" ;;
+            *) break ;;
+        esac
+    done
+    if [ $# -eq 0 ]; then
+        [ -z "$wait" ] || die 2 "$SYNC_USAGE"
+        in_box_bigfiles list $json
+    fi
+    [ -z "$json" ] || die 2 "$SYNC_USAGE"
+    n=$#
+    for arg do
+        if [ -z "$ended" ]; then
+            case $arg in --) ended=1; continue ;; -*) die 2 "$SYNC_USAGE" ;; esac
+        fi
+        folder_rel "$arg"; set -- "$@" "$(dash_safe "$rel")"
+    done
+    shift "$n"
+    in_box_bigfiles sync $wait "$@"
+}
+
+# tv unsync PATH...: remove this computer's copy of big files. It has no
+# options, so before -- anything that looks like one is a usage error.
+cmd_unsync() {
+    need_config
+    n=$# ended=
+    for arg do
+        if [ -z "$ended" ]; then
+            case $arg in --) ended=1; continue ;; -*) die 2 "Usage: tv unsync PATH..." ;; esac
+        fi
+        folder_rel "$arg"; set -- "$@" "$(dash_safe "$rel")"
+    done
+    shift "$n"
+    [ $# -gt 0 ] || die 2 "Usage: tv unsync PATH..."
+    in_box_bigfiles unsync "$@"
+}
+
 # The physical path of $1 with every symlink followed, files included: each hop
 # is read from where the link really is, so ../ in a link means what the disk
 # means. Fails if it's dangling or loops (more than 40 hops).
@@ -886,12 +996,33 @@ cmd_open() {
     "$opener" "$resolved" || die 1 "$opener couldn't open it."
 }
 
+# True if $rel is under bigfiles/, or $logical is a symlink pointing into it.
+is_big_path() {
+    case $rel in bigfiles/*) return 0 ;; esac
+    [ -L "$logical" ] || return 1
+    case $(readlink "$logical") in *bigfiles/*) return 0 ;; esac
+    return 1
+}
+
+# Print $1 as one shell word: bare if it has only A-Za-z0-9._/-, else in
+# single quotes, with each single quote written '\''.
+shell_word() {
+    case $1 in
+        ''|*[!A-Za-z0-9._/-]*) printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")" ;;
+        *) printf '%s' "$1" ;;
+    esac
+}
+
 # Resolve $logical to $resolved and say why not, returning tv open's exit
 # status, if it is gone (3), outside the folder (2) or would run code (1).
 # With --print the code check is skipped: nothing is opened.
 open_check() {
     resolved=$(real_path "$logical") || { say "$logical"
-        echo "That file isn't on this computer yet. Syncthing may not have brought it, or it's been deleted." >&2
+        if is_big_path; then
+            echo "That's a big file this computer hasn't fetched. Fetch it with: tv sync $(shell_word "$rel")" >&2
+        else
+            echo "That file isn't on this computer yet. Syncthing may not have brought it, or it's been deleted." >&2
+        fi
         return 3; }
     case $resolved in
         "$root"|"$root"/*) ;;
@@ -1173,6 +1304,8 @@ tv: Terminal Values' box.
   tv pages [PAGE]  open TVhome Pages (or one, by its path in www/)
   tv link PATH     print a TVhome link for a file in the folder (and copy it)
   tv open LINK     open your own copy of a TVhome link's file (--print: just its path)
+  tv sync [PATH]   list TV's big files, or fetch one (a file, a directory, or a link to one)
+  tv unsync PATH   remove this computer's copy of a big file; TVhome keeps its own
   tv shell         a shell in the box, in the TVhome Folder
   tv run CMD ...   run any command in the box, in the TVhome Folder
   tv import-key    bring in your saved age key (tv import-key < file)
@@ -1211,6 +1344,8 @@ case $cmd in
     claude-rc) cmd_claude_rc "$@" ;;
     link) cmd_link "$@" ;;
     open) cmd_open "$@" ;;
+    sync) cmd_sync "$@" ;;
+    unsync) cmd_unsync "$@" ;;
     decode-link) decode_link "${1:-}" && printf '%s\t%s\n' "$rel" "$isdir" || { echo "$why" >&2; exit 2; } ;;
     import-key) cmd_import_key "$@" ;;
     export-key) cmd_export_key "$@" ;;
@@ -1223,7 +1358,7 @@ case $cmd in
     help|-h|--help) usage ;;
     *)  # A near miss gets a suggestion: tv catchup, tv catch_up, tv Status.
         near=$(printf '%s' "$cmd" | tr 'A-Z_' 'a-z-')
-        for c in join start stop status stats identity doctor catch-up changes push phone claude-rc git passage run shell pages link open \
+        for c in join start stop status stats identity doctor catch-up changes push phone claude-rc git passage run shell pages link open sync unsync \
                  import-key export-key folder move update uninstall; do
             [ "$(printf '%s' "$c" | tr -d -)" = "$(printf '%s' "$near" | tr -d -)" ] && near=$c && break
             c=

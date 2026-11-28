@@ -523,6 +523,40 @@ def test_join_takes_back_a_folder_only_syncthing_has_touched(box):
     assert r.returncode == 0, r.stdout + r.stderr
 
 
+def big_files_folder_markers(folder):
+    """A folder as a join leaves it: Syncthing's markers, and a bigfiles/ of only
+    the big files' folder's own."""
+    (folder / ".stfolder").mkdir(parents=True)
+    (folder / ".stignore").write_text("x\n")
+    (folder / "bigfiles" / ".stfolder").mkdir(parents=True)
+    (folder / "bigfiles" / ".stversions").mkdir()
+    (folder / "bigfiles" / ".stignore").write_text("x\n")
+    (folder / "bigfiles" / ".stignore-bigfiles").write_text("")
+
+
+@pytest.mark.parametrize("finder", [False, True])
+def test_join_also_takes_back_a_folder_with_an_empty_bigfiles(box, finder):
+    box.runtimes("docker")
+    folder = box.home / "terminalvalues"
+    big_files_folder_markers(folder)
+    if finder:
+        # The Finder makes one in any directory a Mac user opens.
+        (folder / "bigfiles" / ".DS_Store").write_bytes(b"\0\0\0\1Bud1")
+    r = box.tv("join", input=INVITE)
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "already has files in it" not in r.stdout + r.stderr
+
+
+def test_join_wont_take_a_folder_whose_bigfiles_has_a_file(box):
+    box.runtimes("docker")
+    folder = box.home / "terminalvalues"
+    big_files_folder_markers(folder)
+    (folder / "bigfiles" / "a.mov").write_text("x")
+    r = box.tv("join", input=INVITE)
+    assert r.returncode == 2
+    assert "already has files in it" in r.stderr
+
+
 def test_pages_opens_a_page_by_its_path(box):
     # Once www/ has a front page, a member's own page isn't in a listing.
     box.runtimes("docker")
@@ -944,9 +978,9 @@ def test_the_apps_own_update_options_still_work(box, tmp_path):
 BOX_DOCTOR = json.dumps({"results": [
     {"id": i, "status": "ok", "message": f"{i} is fine", "fix": None}
     for i in ["tailnet", "route", "tvhome-ssh", "tvhome-pages", "tvhome-sync", "sync-errors",
-              "folder", "stignore", "age-key", "recipient", "disk-box"]]})
+              "folder", "stignore", "bigfiles", "age-key", "recipient", "disk-box"]]})
 ALL_IDS = ["runtime", "box", "image", "tailnet", "route", "tvhome-ssh", "tvhome-pages",
-           "tvhome-sync", "sync-errors", "folder", "stignore", "age-key", "recipient",
+           "tvhome-sync", "sync-errors", "folder", "stignore", "bigfiles", "age-key", "recipient",
            "disk-box", "disk-mac", "port", "links", "newer-box"]
 
 
@@ -1472,6 +1506,41 @@ def test_open_a_dangling_symlink_is_missing(box):
     assert r.returncode == 3 and "isn't on this computer yet" in r.stderr
 
 
+FETCH = "That's a big file this computer hasn't fetched. Fetch it with: tv sync "
+
+
+@pytest.mark.parametrize("link, target, shown", [
+    ("tvhome://folder/bigfiles/broll/a.mov", None, "bigfiles/broll/a.mov"),
+    ("tvhome://folder/doc/clip.mov", "../bigfiles/broll/a.mov", "doc/clip.mov"),
+])
+def test_open_says_how_to_fetch_a_big_file_that_isnt_here(box, link, target, shown):
+    folder = openable(box)
+    if target:
+        (folder / "doc" / "clip.mov").symlink_to(target)
+    for extra in ([], ["--print"]):
+        r = box.tv("open", *extra, link)
+        assert (r.returncode, r.stdout) == (3, f"{folder}/{shown}\n")
+        assert FETCH + shown in r.stderr
+        assert "Syncthing" not in r.stderr
+
+
+def test_open_quotes_a_big_file_name_for_the_shell(box):
+    folder = openable(box)
+    r = box.tv("open", "tvhome://folder/bigfiles/broll/sf%20it's.mov")
+    assert r.returncode == 3
+    assert FETCH + "'bigfiles/broll/sf it'\\''s.mov'\n" in r.stderr
+
+
+def test_open_still_says_not_here_for_a_document(box):
+    folder = openable(box)
+    (folder / "doc" / "elsewhere.md").symlink_to("../nowhere/x.md")
+    for name in ("missing.md", "elsewhere.md"):
+        r = box.tv("open", f"tvhome://folder/doc/{name}")
+        assert r.returncode == 3
+        assert "isn't on this computer yet" in r.stderr
+        assert "big file" not in r.stderr
+
+
 def test_open_refuses_a_symlink_out(box, tmp_path):
     folder = openable(box)
     (box.home / "outside").mkdir()
@@ -1672,7 +1741,7 @@ def test_phone_on_a_box_from_before_it(box):
     # The app updates itself before the box does: say so, not the runtime's error.
     box.runtimes("docker")
     box.configure()
-    r = box.tv("phone", "--json", FAKE_STATE="running", FAKE_EXEC_FAILS="1")
+    r = box.tv("phone", "--json", FAKE_STATE="running", FAKE_MISSING="tvbox-phone")
     assert r.returncode == 1
     assert "tv update" in r.stderr
     assert not [c for c in box.calls() if c[-1:] == ["tvbox-phone"] or c[-2:] == ["tvbox-phone", "--json"]]
@@ -1737,3 +1806,194 @@ def test_claude_rc_needs_to_have_joined(box):
     assert r.returncode == 2
     assert "tv join" in r.stderr
     assert not (box.tmp / "claude-args").exists()
+
+
+# --- tv sync and tv unsync ------------------------------------------------------
+
+def big_folder(box, **config):
+    """A folder with a fetched talk, linked from doc/talks, and a running box."""
+    box.runtimes("docker")
+    box.configure(**config)
+    folder = box.home / "terminalvalues"
+    (folder / "bigfiles" / "talks").mkdir(parents=True)
+    (folder / "bigfiles" / "talks" / "x.mp4").write_text("x")
+    (folder / "doc" / "talks").mkdir(parents=True)
+    (folder / "doc" / "talks" / "x.mp4").symlink_to("../../bigfiles/talks/x.mp4")
+    return folder
+
+
+def tv_in(box, cwd, *args, **env):
+    e = box_env(box)
+    e.setdefault("FAKE_STATE", "running")
+    e.update(env)
+    return subprocess.run([SH, str(TV), *args], cwd=cwd, capture_output=True, text=True, env=e)
+
+
+def sent(box):
+    """What tv asked the box's tvbox-bigfiles to do, or None if it didn't."""
+    for c in box.calls():
+        if len(c) > 1 and c[1] == "exec" and "tvbox-bigfiles" in c:
+            return c[c.index("tvbox-bigfiles") + 1:]
+    return None
+
+
+def test_sync_lists_through_the_box(box):
+    folder = big_folder(box)
+    r = tv_in(box, folder, "sync", FAKE_EXEC_OUT="bigfiles/talks/x.mp4  here")
+    assert r.returncode == 0, r.stderr
+    assert sent(box) == ["list"]
+    assert "bigfiles/talks/x.mp4" in r.stdout
+    box.log.write_text("")
+    assert tv_in(box, folder, "sync", "--json").returncode == 0
+    assert sent(box) == ["list", "--json"]
+
+
+def test_sync_passes_folder_relative_paths(box):
+    folder = big_folder(box)
+    (folder / "bigfiles" / "broll").mkdir()
+    # doc/talks/x.mp4 is a link into bigfiles/: the box follows it, not tv.
+    r = tv_in(box, folder / "doc" / "talks", "sync", "x.mp4", "../../bigfiles/broll/")
+    assert r.returncode == 0, r.stderr
+    assert sent(box) == ["sync", "doc/talks/x.mp4", "bigfiles/broll"]
+
+
+def test_sync_takes_a_path_that_isnt_on_disk(box):
+    folder = big_folder(box)
+    r = tv_in(box, box.home, "sync", str(folder / "bigfiles" / "broll" / "nope.mov"))
+    assert r.returncode == 0, r.stderr
+    assert sent(box) == ["sync", "bigfiles/broll/nope.mov"]
+    box.log.write_text("")
+    r = tv_in(box, folder / "doc", "sync", "./../bigfiles/./broll/../broll/nope.mov")
+    assert sent(box) == ["sync", "bigfiles/broll/nope.mov"]
+
+
+def test_sync_wait_is_passed_on(box):
+    folder = big_folder(box)
+    r = tv_in(box, folder, "sync", "--wait", "bigfiles/talks/x.mp4")
+    assert r.returncode == 0, r.stderr
+    assert sent(box) == ["sync", "--wait", "bigfiles/talks/x.mp4"]
+
+
+# From doc/: .. and its other spellings are the folder itself, which isn't a big file.
+@pytest.mark.parametrize("where", ["/etc/hosts", "../../elsewhere", "..", "./../", "../talks/../..",
+                                   "../../terminalvalues2/bigfiles/a.mov"])
+def test_sync_refuses_outside_the_folder(box, where):
+    folder = big_folder(box)
+    for cmd in ("sync", "unsync"):
+        r = tv_in(box, folder / "doc", cmd, where)
+        assert r.returncode == 2, (cmd, r.stderr)
+        assert f"{where} isn't in the TVhome Folder ({folder})." in r.stderr
+    assert sent(box) is None
+
+
+def test_sync_through_a_symlinked_folder(box):
+    real = box.home / "terminalvalues"
+    link = box.home / "tvlink"
+    link.symlink_to(real)
+    folder = big_folder(box, FOLDER=str(link))
+    assert folder == real
+    # The folder as configured, its physical path, or a working directory in it.
+    for cwd, arg in [(box.home, str(link / "bigfiles" / "talks" / "x.mp4")),
+                     (box.home, os.path.realpath(real) + "/bigfiles/talks/x.mp4"),
+                     (link / "bigfiles", "talks/x.mp4")]:
+        box.log.write_text("")
+        r = tv_in(box, cwd, "sync", arg)
+        assert r.returncode == 0, r.stderr
+        assert sent(box) == ["sync", "bigfiles/talks/x.mp4"], arg
+
+
+def test_sync_takes_a_name_starting_with_a_dash(box):
+    folder = big_folder(box)
+    r = tv_in(box, folder / "bigfiles", "sync", "--", "-odd-name.mov")
+    assert r.returncode == 0, r.stderr
+    assert sent(box) == ["sync", "bigfiles/-odd-name.mov"]
+    # The box program takes no --, so a folder-relative path can't start with a dash.
+    box.log.write_text("")
+    tv_in(box, folder, "unsync", "--", "-odd-name.mov")
+    assert sent(box) == ["unsync", "./-odd-name.mov"]
+    # After --, an option's name is a path too.
+    box.log.write_text("")
+    tv_in(box, folder / "bigfiles", "sync", "--wait", "--", "a.mov", "--json")
+    assert sent(box) == ["sync", "--wait", "bigfiles/a.mov", "bigfiles/--json"]
+
+
+@pytest.mark.parametrize("cwd", ["bigfiles", "bigfiles/talks"])
+def test_sync_refuses_an_empty_path(box, cwd):
+    # As from an unset shell variable: not the working directory.
+    folder = big_folder(box)
+    for args in (["sync", ""], ["unsync", ""], ["unsync", "talks", ""]):
+        r = tv_in(box, folder / cwd, *args)
+        assert r.returncode == 2, (args, r.stderr)
+        assert "An empty path isn't a file in the TVhome Folder." in r.stderr
+    assert sent(box) is None
+
+
+@pytest.mark.parametrize("args,usage", [
+    (["sync", "--json", "bigfiles/talks/x.mp4"], "Usage: tv sync [--wait] [PATH...]  or  tv sync --json"),
+    (["sync", "--wait"], "Usage: tv sync [--wait] [PATH...]  or  tv sync --json"),
+    (["sync", "--bogus"], "Usage: tv sync [--wait] [PATH...]  or  tv sync --json"),
+    (["sync", "bigfiles/talks/x.mp4", "--json"], "Usage: tv sync [--wait] [PATH...]  or  tv sync --json"),
+    (["sync", "bigfiles/talks/x.mp4", "--wait"], "Usage: tv sync [--wait] [PATH...]  or  tv sync --json"),
+    (["sync", "bigfiles/talks/x.mp4", "-x"], "Usage: tv sync [--wait] [PATH...]  or  tv sync --json"),
+    (["unsync"], "Usage: tv unsync PATH..."),
+    (["unsync", "--"], "Usage: tv unsync PATH..."),
+    (["unsync", "-x"], "Usage: tv unsync PATH..."),
+    (["unsync", "bigfiles/talks", "--wait"], "Usage: tv unsync PATH..."),
+])
+def test_sync_usage(box, args, usage):
+    folder = big_folder(box)
+    r = tv_in(box, folder, *args)
+    assert r.returncode == 2 and usage in r.stderr
+    assert sent(box) is None
+
+
+def test_unsync_passes_paths_and_the_boxs_status(box):
+    folder = big_folder(box)
+    r = tv_in(box, folder / "doc" / "talks", "unsync", "x.mp4",
+              FAKE_EXEC_STATUS="1", FAKE_EXEC_OUT="TVhome doesn't have it yet.")
+    assert r.returncode == 1
+    assert "TVhome doesn't have it yet." in r.stdout
+    assert "before big files" not in r.stdout + r.stderr
+    assert sent(box) == ["unsync", "doc/talks/x.mp4"]
+    # Every status is the program's own, 127 included: tv adds nothing.
+    for status in ("0", "1", "2", "3", "127"):
+        for args in (["unsync", "bigfiles/talks"], ["sync", "bigfiles/talks"], ["sync"]):
+            r = tv_in(box, folder, *args, FAKE_EXEC_STATUS=status)
+            assert (r.returncode, r.stdout, r.stderr) == (int(status), "", ""), (args, status)
+
+
+def test_sync_asks_the_box_for_the_program_first(box):
+    folder = big_folder(box)
+    tv_in(box, folder, "sync", "bigfiles/talks", FAKE_EXEC_STATUS="1")
+    execs = [c for c in box.calls() if len(c) > 1 and c[1] == "exec"]
+    assert execs[-1][-3:] == ["tvbox-bigfiles", "sync", "bigfiles/talks"]
+    assert execs[-2][-3:] == ["sh", "-c", "command -v tvbox-bigfiles >/dev/null 2>&1"]
+    calls = box.calls()
+    assert calls[calls.index(execs[-1]) - 1] == execs[-2]
+
+
+def test_sync_needs_the_box(box):
+    folder = big_folder(box)
+    for args in (["sync"], ["sync", "bigfiles/talks"], ["unsync", "bigfiles/talks"]):
+        r = tv_in(box, folder, *args, FAKE_STATE="stopped")
+        assert r.returncode == 3
+        assert "The box isn't running. Start it with: tv start" in r.stderr
+    assert sent(box) is None
+
+
+def test_sync_on_an_older_box_says_to_update(box):
+    # Apple's container exits 1 for a missing command, as tvbox-bigfiles does
+    # for a refusal, so tv asks the box whether it has the program.
+    folder = big_folder(box)
+    for args in (["sync"], ["sync", "bigfiles/talks"], ["unsync", "bigfiles/talks"]):
+        r = tv_in(box, folder, *args, FAKE_MISSING="tvbox-bigfiles", FAKE_EXEC_STATUS="1")
+        assert r.returncode == 1
+        assert "This box is from before big files. Get the new one with: tv update" in r.stderr
+    assert sent(box) is None
+
+
+def test_help_lists_sync_and_unsync():
+    text = subprocess.run([SH, str(TV), "help"], capture_output=True, text=True).stdout
+    assert "  tv sync [PATH]   list TV's big files" in text
+    assert "  tv unsync PATH   remove this computer's copy" in text
+    assert text.index("tv open LINK") < text.index("tv sync") < text.index("tv unsync")

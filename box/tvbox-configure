@@ -1,6 +1,6 @@
 #!/bin/sh
 # Sets up the box for the member, at every start (each step is idempotent):
-# Syncthing's settings, the folder's ignore rules, and ssh to tvhome.
+# Syncthing's settings, the folders' ignore rules, and ssh to tvhome.
 set -u
 . /state/tvhome.env
 INSIDE=/home/tv/terminalvalues
@@ -9,6 +9,13 @@ cli() { syncthing cli --home="$ST" "$@"; }
 
 # Only TV's data syncs; code and instructions come by git.
 cp /etc/tvbox/stignore "$INSIDE/.stignore"
+# bigfiles/ is a folder of its own. Its rules include .stignore-bigfiles,
+# and Syncthing stops the folder if an included file is missing, so make
+# sure it exists before the rules, and both before Syncthing hears of it.
+# If tidy fails, still leave an (empty) file: no file would stop big files.
+mkdir -p "$INSIDE/bigfiles/.stfolder"
+tvbox-bigfiles tidy || : >> "$INSIDE/bigfiles/.stignore-bigfiles"
+cp /etc/tvbox/stignore-bigfiles "$INSIDE/bigfiles/.stignore"
 
 # Commits carry the member's name and email (from tv join).
 [ -n "${TV_NAME:-}" ] && git config --global user.name "$TV_NAME"
@@ -42,6 +49,10 @@ cli config options local-ann-enabled set false
 cli config options relays-enabled set false
 cli config options natenabled set false
 cli config options uraccepted set -- -1
+# Syncthing lets only as many folders scan or sync at once as it sees CPUs:
+# with one, the documents would wait behind a big file's whole transfer.
+# -1 is no limit.
+cli config options raw-max-folder-concurrency set -- -1
 
 if [ -n "$TVHOME_SYNCTHING_ID" ]; then
     # As JSON: Syncthing 1.29's `devices add --addresses` crashes.
@@ -58,3 +69,16 @@ if [ -n "$TVHOME_SYNCTHING_ID" ]; then
     cli config folders terminalvalues devices list | grep -qx "$TVHOME_SYNCTHING_ID" ||
         cli config folders terminalvalues devices add --device-id "$TVHOME_SYNCTHING_ID"
 fi
+# The big files, as a folder of their own, so a big file in transfer holds
+# up no document. The two folders share one connection to TVhome, though,
+# and the blocks this folder asks for queue ahead of the documents: a short
+# queue (the default is 32 MiB) shortens the documents' wait.
+cli config folders list | grep -qx terminalvalues-bigfiles ||
+    cli config folders add --id terminalvalues-bigfiles --label "Terminal Values big files" --path "$INSIDE/bigfiles"
+cli config folders terminalvalues-bigfiles ignore-perms set true
+cli config folders terminalvalues-bigfiles rescan-intervals set 15
+if [ -n "$TVHOME_SYNCTHING_ID" ]; then
+    cli config folders terminalvalues-bigfiles devices list | grep -qx "$TVHOME_SYNCTHING_ID" ||
+        cli config folders terminalvalues-bigfiles devices add --device-id "$TVHOME_SYNCTHING_ID"
+fi
+cli config folders terminalvalues-bigfiles puller-max-pending-kib set 2048

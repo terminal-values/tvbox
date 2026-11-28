@@ -11,9 +11,9 @@ enum TVLink {
     /// so TVhome has no copy; or hidden, which TVhome won't serve.
     enum Refusal: Error, Equatable { case outside, git, hidden }
 
-    /// The directories Syncthing carries; everything else in the folder
-    /// travels by git.
-    private static let synced: Set<String> = ["doc", "www", "ledger", "entity", "site", "users"]
+    /// The directories TVhome holds (bigfiles/ only in part on each computer);
+    /// everything else in the folder travels by git.
+    private static let synced: Set<String> = ["doc", "www", "ledger", "entity", "site", "users", "bigfiles"]
 
     /// Names that travel by git (or not at all) wherever they are: box/stignore's
     /// list, lower-cased, as tv's link_refusal has it.

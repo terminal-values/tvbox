@@ -10,7 +10,10 @@
   {"path": "doc/Agents.md", "refused": "git"},
   {"path": "users/sam/secrets/x.txt", "refused": "git"},
   {"path": "doc/.notes.txt", "refused": "hidden"},
-  {"path": ".stversions/doc/a.txt", "refused": "git"}
+  {"path": ".stversions/doc/a.txt", "refused": "git"},
+  {"path": "bigfiles/broll/sf skyline.mov", "dir": false, "link": "https://home.terminalvalues.org/#bigfiles/broll/sf%20skyline.mov"},
+  {"path": "bigfiles/site", "dir": true, "link": "https://home.terminalvalues.org/#bigfiles/site/"},
+  {"path": "bigfiles/review/CLAUDE.md", "dir": false, "refused": "git"}
 ],
 "decodes": [
   {"link": "tvhome://folder//", "path": "", "dir": true},
