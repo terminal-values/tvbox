@@ -130,11 +130,15 @@ create_box() {
     need_config
     if port_stays_busy "$PORT"; then port_taken_message >&2; return 1; fi
     [ -r "$CONFIG" ] && write_config
+    set -- -d --name "$BOX"
     if [ "$RT" = container ]; then
+        # At the guest's default MTU of 1280, Linux rejects Tailscale's
+        # batched UDP sends with EMSGSIZE. Allow room for the tunnel headers.
+        set -- "$@" --network default,mtu=1500
         container volume inspect "$VOLUME" >/dev/null 2>&1 ||
             container volume create "$VOLUME" >/dev/null
     fi
-    "$RT" run -d --name "$BOX" \
+    "$RT" run "$@" \
         -v "$FOLDER:$INSIDE" -v "$VOLUME:/state" \
         -p "127.0.0.1:$PORT:$INNER_PORT" \
         -e "TV_UID=$UID_IN" -e "TV_GID=$GID_IN" -e "TV_LOGIN=$LOGIN" \

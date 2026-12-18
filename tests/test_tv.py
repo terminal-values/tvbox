@@ -156,6 +156,25 @@ def test_start_args_quote_spaces(box):
     assert "TV_NAME=Sam Smith" in run and "TV_EMAIL=sam@example.org" in run
 
 
+@pytest.mark.parametrize("runtime", ["container", "docker", "podman"])
+@pytest.mark.parametrize("command", ["start", "update"])
+def test_only_apple_container_needs_a_larger_mtu(box, runtime, command):
+    box.runtimes(runtime)
+    box.configure()
+    if command == "start":
+        r = box.tv("start")
+    else:
+        # The Mac app replaces an existing box with its pinned image.
+        r = box.tv("update", "--to", "sha256:pinned", "--revision", NEW, FAKE_STATE="running")
+    assert r.returncode == 0, r.stdout + r.stderr
+    run = box.call("run")
+    if runtime == "container":
+        assert "--network" in run
+        assert run[run.index("--network") + 1] == "default,mtu=1500"
+    else:
+        assert "--network" not in run
+
+
 def test_start_existing_box_starts_it(box):
     box.runtimes("docker")
     box.configure()
